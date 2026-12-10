@@ -331,6 +331,21 @@ def extract_all_attachments(
         }
 
 
+def _is_file_inside(candidate: Path, folder: Path) -> bool:
+    """
+    True if candidate is an existing file whose real location is inside folder.
+
+    The attachment filename comes from the email, so the sender controls it.
+    An absolute name or one containing '..' would otherwise point outside
+    Mail's Attachments folder. Resolving also follows any symlink.
+    """
+    try:
+        real = candidate.resolve(strict=True)
+        return real.is_file() and real.is_relative_to(folder.resolve(strict=True))
+    except (OSError, RuntimeError):
+        return False
+
+
 def _find_external_attachment(emlx_path: Path, filename: str) -> Optional[Path]:
     """
     Find an attachment stored externally by Mail.app.
@@ -353,13 +368,13 @@ def _find_external_attachment(emlx_path: Path, filename: str) -> Optional[Path]:
                     if sub_dir.is_dir():
                         # Try exact match
                         potential_file = sub_dir / filename
-                        if potential_file.exists():
+                        if _is_file_inside(potential_file, sub_dir):
                             return potential_file
 
                         # Try with sanitized name
                         alt_filename = filename.replace('/', '_').replace('\\', '_')
                         potential_file = sub_dir / alt_filename
-                        if potential_file.exists():
+                        if _is_file_inside(potential_file, sub_dir):
                             return potential_file
 
         return None
