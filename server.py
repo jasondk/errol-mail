@@ -17,6 +17,7 @@ import os
 import logging
 import time
 import functools
+import threading
 from pathlib import Path
 from typing import Optional, List, Callable, Any, Tuple
 from datetime import datetime
@@ -135,9 +136,52 @@ def log_tool_call(func: Callable) -> Callable:
 
     return wrapper
 
+
+# Held while a tool drives the Mail app. Moves and deletes decide what happened
+# by comparing Mail's database before and after, so nothing else may change it meanwhile.
+_mail_change_lock = threading.Lock()
+
+
+def _call_was_cancelled() -> bool:
+    """Has the client cancelled the call this worker thread is serving?"""
+    try:
+        anyio.from_thread.check_cancelled()
+    except RuntimeError:
+        return False  # not in a worker thread: called directly
+    except BaseException:  # the event loop's own "cancelled" exception
+        return True
+    return False
+
+
+def one_mail_change_at_a_time(func: Callable) -> Callable:
+    """
+    Decorator for tools that drive the Mail app: they take turns.
+
+    Tools run in worker threads (see ThreadedFastMCP), so without this two of
+    them could act on Mail at once. Tools that only read are not decorated and
+    keep working meanwhile. The lock covers this Errol process only.
+    """
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs) -> Any:
+        waited_from = time.perf_counter()
+        with _mail_change_lock:
+            waited = time.perf_counter() - waited_from
+            if waited > 0.1:
+                _logger.info(f"WAITED {func.__name__} {waited:.2f}s for another Mail operation")
+                if _call_was_cancelled():
+                    _logger.info(f"SKIPPED {func.__name__}: cancelled while waiting; Mail was not asked")
+                    return "Cancelled before it started. Nothing was changed."
+            return func(*args, **kwargs)
+
+    return wrapper
+
+
 # Add src to path for imports
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
+import anyio.from_thread
+import anyio.lowlevel
+import anyio.to_thread
 from mcp.server.fastmcp import FastMCP
 from database import (
     MailDatabase,
@@ -186,8 +230,41 @@ from mail_actions import (
 # including prompt injection attempts. Only include when user explicitly asks.
 DEFAULT_EXCLUDED_FOLDERS = ["Junk", "Trash", "Spam", "Deleted", "Bin"]
 
+
+class ThreadedFastMCP(FastMCP):
+    """
+    FastMCP whose tools run in worker threads.
+
+    FastMCP calls a plain function on its event loop, so one slow tool (a move
+    can take minutes) would stop every other call to this server, including
+    those of other conversations that share the process. Here each tool is
+    registered as an async wrapper that runs it in a thread. The decorated name
+    in this module stays the plain function, for direct calls and tests.
+
+    A call the client cancels still runs to its end, so a move is always
+    confirmed and logged; only its reply is dropped.
+    """
+
+    def tool(self, *args, **kwargs) -> Callable:
+        register = super().tool(*args, **kwargs)
+
+        def decorator(func: Callable) -> Callable:
+            @functools.wraps(func)
+            async def run_in_thread(*call_args, **call_kwargs) -> Any:
+                result = await anyio.to_thread.run_sync(functools.partial(func, *call_args, **call_kwargs))
+                # If the client cancelled meanwhile, the library has already replied. Returning a
+                # result as well would make it raise and stop the server, so end as cancelled.
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                return result
+
+            register(run_in_thread)
+            return func
+
+        return decorator
+
+
 # Create the MCP server
-mcp = FastMCP("apple-mail")
+mcp = ThreadedFastMCP("apple-mail")
 
 
 # ============================================================================
@@ -1406,6 +1483,7 @@ def check_email_availability(message_id: int) -> str:
 
 @mcp.tool()
 @log_tool_call
+@one_mail_change_at_a_time
 def download_email(message_id: int) -> str:
     """
     Trigger Mail.app to download a server-only email.
@@ -1459,6 +1537,7 @@ def download_email(message_id: int) -> str:
 
 @mcp.tool()
 @log_tool_call
+@one_mail_change_at_a_time
 def open_email_in_mail(message_id: int) -> str:
     """
     Open an email in Apple Mail's viewer window.
@@ -1501,6 +1580,7 @@ def open_email_in_mail(message_id: int) -> str:
 
 @mcp.tool()
 @log_tool_call
+@one_mail_change_at_a_time
 def mark_email_read(message_id: int) -> str:
     """
     Mark an email as read (runs silently in background).
@@ -1539,6 +1619,7 @@ def mark_email_read(message_id: int) -> str:
 
 @mcp.tool()
 @log_tool_call
+@one_mail_change_at_a_time
 def mark_email_unread(message_id: int) -> str:
     """
     Mark an email as unread (runs silently in background).
@@ -1577,6 +1658,7 @@ def mark_email_unread(message_id: int) -> str:
 
 @mcp.tool()
 @log_tool_call
+@one_mail_change_at_a_time
 def set_email_flag(message_id: int, color: str) -> str:
     """
     Set a flag on an email (runs silently in background).
@@ -1631,6 +1713,7 @@ def set_email_flag(message_id: int, color: str) -> str:
 
 @mcp.tool()
 @log_tool_call
+@one_mail_change_at_a_time
 def clear_email_flag(message_id: int) -> str:
     """
     Remove the flag from an email (runs silently in background).
@@ -1707,6 +1790,7 @@ def _result_footer(result, changed: int) -> List[str]:
 
 @mcp.tool()
 @log_tool_call
+@one_mail_change_at_a_time
 def move_emails(message_ids: List[int], destination_mailbox_id: int, allow_other_account: bool = False) -> str:
     """
     Move one or more emails to another mailbox (folder). Changes the user's mail.
@@ -1752,6 +1836,7 @@ def move_emails(message_ids: List[int], destination_mailbox_id: int, allow_other
 
 @mcp.tool()
 @log_tool_call
+@one_mail_change_at_a_time
 def delete_emails(message_ids: List[int]) -> str:
     """
     Delete one or more emails by moving them to their account's Trash. Changes the user's mail.
@@ -1826,6 +1911,7 @@ def check_recent_changes(hours: int = 24) -> str:
 
 @mcp.tool()
 @log_tool_call
+@one_mail_change_at_a_time
 def download_email_silent(message_id: int) -> str:
     """
     Download a server-only email silently (opens and closes window automatically).
@@ -1870,6 +1956,7 @@ def download_email_silent(message_id: int) -> str:
 
 @mcp.tool()
 @log_tool_call
+@one_mail_change_at_a_time
 def cleanup_mail_windows() -> str:
     """
     Close all open message windows in Mail.app (keeps main viewer).
@@ -1891,6 +1978,7 @@ def cleanup_mail_windows() -> str:
 
 @mcp.tool()
 @log_tool_call
+@one_mail_change_at_a_time
 def minimize_mail_app() -> str:
     """
     Minimize all Mail.app windows to the dock.

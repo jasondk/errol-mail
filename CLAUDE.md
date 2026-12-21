@@ -93,6 +93,8 @@ mkdir -p ~/.claude/skills/errol && unzip -o errol.skill -d ~/.claude/skills/erro
 ## Common Patterns
 
 - **Tool decorator chain**: `@mcp.tool()` then `@log_tool_call` — order matters
+- **Tools run in worker threads** (`ThreadedFastMCP` in server.py), so a slow one does not hold up other calls. Write tools as plain functions, and replace shared caches whole rather than editing them in place
+- **Tools that drive the Mail app** also need `@one_mail_change_at_a_time`, directly under `@log_tool_call`; they take turns (within one Errol process). `tests/test_concurrency.py` checks that none is missed
 - **DB access**: Always use `with db.connection() as conn:` context manager (read-only, auto-close)
 - **Message formatting**: `_format_messages()` handles markdown table output with escaping
 - **File lookup**: `_find_email_file()` for single, `_find_email_files_batch()` for multiple
