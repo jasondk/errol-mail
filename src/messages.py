@@ -5,11 +5,24 @@ Apple Mail Message Access
 Query and retrieve messages from the Mail database.
 """
 
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 from datetime import datetime
 import urllib.parse
 
 from database import MailDatabase, MAIL_V10_PATH
+
+
+def mailbox_filter_sql(mailbox_ids: List[int], with_labels: bool = False) -> Tuple[str, List[int]]:
+    """
+    SQL condition (for a messages table aliased `m`) that keeps only messages
+    in the given mailboxes, with its parameters.
+
+    An empty list gives a condition that matches nothing.
+    """
+    if not mailbox_ids:
+        return "0", []
+    marks = ",".join("?" * len(mailbox_ids))
+    return f"m.mailbox IN ({marks})", list(mailbox_ids)
 
 
 class MessageQuery:
@@ -23,6 +36,17 @@ class MessageQuery:
             db: Optional MailDatabase instance (creates new one if not provided)
         """
         self.db = db or MailDatabase()
+
+    def mailbox_ids(self, folder: Optional[str], account_id: Optional[str]) -> Optional[List[int]]:
+        """
+        Mailbox ROWIDs selected by a folder name and/or an account.
+
+        Returns None when neither is given (no restriction), and an empty
+        list when they are given but match no mailbox.
+        """
+        if not folder and account_id is None:
+            return None
+        return [mb["id"] for mb in self.db.find_mailbox(folder or "", account_id)]
 
     def get_recent_messages(
         self,
@@ -250,7 +274,8 @@ class MessageQuery:
         self,
         folder_name: str,
         limit: int = 20,
-        include_read: bool = True
+        include_read: bool = True,
+        account_id: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         """
         Get messages from a folder by name.
@@ -259,12 +284,13 @@ class MessageQuery:
             folder_name: Folder name to search for (e.g., "Projects")
             limit: Maximum number of messages
             include_read: Whether to include read messages
+            account_id: Only folders of this account (ID from the mailbox URL)
 
         Returns:
             List of message dictionaries
         """
         # Find matching mailboxes
-        mailboxes = self.db.find_mailbox(folder_name)
+        mailboxes = self.db.find_mailbox(folder_name, account_id)
 
         if not mailboxes:
             return []
@@ -392,7 +418,8 @@ class MessageQuery:
         days_back: Optional[int] = None,
         folder: Optional[str] = None,
         exclude_folders: Optional[List[str]] = None,
-        limit: int = 50
+        limit: int = 50,
+        account_id: Optional[str] = None
     ) -> List[Dict[str, Any]]:
         """
         Search messages with various filters.
@@ -404,10 +431,16 @@ class MessageQuery:
             folder: Filter by folder name (partial match, e.g., "Projects" or "INBOX")
             exclude_folders: List of folder name patterns to exclude (e.g., ["Junk", "Spam", "Trash"])
             limit: Maximum results
+            account_id: Only messages of this account (ID from the mailbox URL)
 
         Returns:
             List of matching messages
         """
+        # Folder and account both come down to a set of mailboxes
+        mailbox_ids = self.mailbox_ids(folder, account_id)
+        if mailbox_ids is not None and not mailbox_ids:
+            return []
+
         with self.db.connection() as conn:
             # messages.sender is a direct FK to addresses.ROWID
             query = """
@@ -470,10 +503,10 @@ class MessageQuery:
                 conditions.append("m.date_received >= ?")
                 params.append(cutoff_timestamp)
 
-            if folder:
-                # Filter by folder name (partial match on mailbox URL)
-                conditions.append("mb.url LIKE ?")
-                params.append(f"%{folder}%")
+            if mailbox_ids is not None:
+                clause, clause_params = mailbox_filter_sql(mailbox_ids)
+                conditions.append(clause)
+                params.extend(clause_params)
 
             if conditions:
                 query += " WHERE " + " AND ".join(conditions)

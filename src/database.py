@@ -352,23 +352,28 @@ class MailDatabase:
 
         return list(accounts.values())
 
-    def find_mailbox(self, search_term: str) -> List[Dict[str, Any]]:
+    def find_mailbox(self, search_term: str, account_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """
         Find mailboxes matching a search term.
 
         Args:
-            search_term: Partial folder name to search for (case-insensitive)
+            search_term: Partial folder name to search for (case-insensitive).
+                An empty string matches every mailbox.
+            account_id: Only mailboxes of this account (the ID in the mailbox
+                URL, compared ignoring case). None means all accounts.
 
         Returns:
             List of matching mailboxes
         """
         mailboxes = self.get_mailboxes()
-        search_lower = search_term.lower()
+        search_lower = (search_term or "").lower()
+        wanted_account = account_id.lower() if account_id is not None else None
 
         return [
             mb for mb in mailboxes
-            if search_lower in mb.get("folder_path", "").lower()
-            or search_lower in mb.get("folder_name", "").lower()
+            if (wanted_account is None or mb.get("account_uuid", "").lower() == wanted_account)
+            and (search_lower in mb.get("folder_path", "").lower()
+                 or search_lower in mb.get("folder_name", "").lower())
         ]
 
 
