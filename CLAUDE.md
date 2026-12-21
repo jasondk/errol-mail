@@ -37,6 +37,7 @@ python server.py --logs          # Show recent log entries
 python server.py --tail          # Follow logs in real-time
 python mail_cli.py mailboxes     # CLI: list mailboxes
 python check_fda.py              # Diagnose Full Disk Access
+python -m pytest tests/          # Unit tests (need pytest; no Mail access needed)
 ```
 
 Logs go to `~/Library/Logs/errol-mail/server.log`.
