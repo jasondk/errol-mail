@@ -599,3 +599,20 @@ def test_moving_into_a_gmail_inbox_that_already_holds_the_email_is_a_merge_not_a
     assert (outcome.status, outcome.new_id) == ("moved", 177)
     assert "merged with a copy of this email that was already in the destination" in outcome.note
     assert where(mail.db, 102) is None
+
+
+def test_recheck_knows_when_errol_itself_changed_the_message_again(mail):
+    moved = mail_actions.move_messages(mail.db, [101], EX_ARCHIVE).outcomes[0]
+    mail_actions.delete_messages(mail.db, [moved.new_id])              # Errol's own later action on the moved message
+    first, second = mail_actions.check_recent_changes(mail.db)
+    assert first.verdict == "changed again later by Errol" and first.still_there is False
+    assert "delete" in first.now and "Deleted Items" in first.now
+    assert second.verdict == "still there"
+
+    # a move that came undone without Errol touching it is still flagged
+    again = mail_actions.move_messages(mail.db, [102], EX_ARCHIVE).outcomes[0]
+    conn = sqlite3.connect(mail.db.db_path)
+    conn.execute("UPDATE messages SET mailbox = ? WHERE ROWID = ?", (EX_INBOX, again.new_id))
+    conn.commit()
+    conn.close()
+    assert mail_actions.check_recent_changes(mail.db)[-1].verdict == "NOT there"
