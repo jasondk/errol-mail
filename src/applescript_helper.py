@@ -337,10 +337,11 @@ end tell
 # HEADLESS MESSAGE MODIFICATION TOOLS
 # ============================================================================
 
-# Flag color mapping
+# Mail's AppleScript `flag index`: 0 = red ... 6 = gray, -1 = not flagged.
+# (The Envelope Index stores the same 0-6 value in bits 39-41 of messages.flags.)
 FLAG_COLORS = {
-    "red": 1, "orange": 2, "yellow": 3, "green": 4,
-    "blue": 5, "purple": 6, "gray": 7, "grey": 7,
+    "red": 0, "orange": 1, "yellow": 2, "green": 3,
+    "blue": 4, "purple": 5, "gray": 6, "grey": 6,
     "none": -1, "clear": -1
 }
 

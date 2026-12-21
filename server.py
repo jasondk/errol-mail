@@ -139,6 +139,7 @@ from database import (
     MailDatabase,
     MailDatabaseError,
     get_flag_names,
+    flag_color_name,
     format_flag,
     FLAG_EMOJIS,
     DEFAULT_FLAG_COLORS
@@ -1415,11 +1416,21 @@ def set_email_flag(message_id: int, color: str) -> str:
     Args:
         message_id: Database ROWID of the message
         color: Flag color (red, orange, yellow, green, blue, purple, gray)
+               or one of your flag labels from list_flag_colors (full label, any case)
 
     This operation runs headless - no windows open, Mail stays in background.
     Changes sync to IMAP/Exchange server.
     """
     try:
+        flag_names = get_flag_names()
+        colour = flag_color_name(color, flag_names)
+        if colour is None:
+            labels = ", ".join(
+                f"{FLAG_EMOJIS.get(fc, '')} {DEFAULT_FLAG_COLORS[fc].lower()} = {name}"
+                for fc, name in flag_names.items() if DEFAULT_FLAG_COLORS.get(fc)
+            )
+            return f"Unknown flag color or label: {color}\n\nAvailable: {labels}"
+
         db = MailDatabase()
         with db.connection() as conn:
             cursor = conn.execute("""
@@ -1434,12 +1445,15 @@ def set_email_flag(message_id: int, color: str) -> str:
             if not row:
                 return f"Message {message_id} not found"
 
-        result = set_message_flag(message_id, row["mailbox_url"], color)
+        result = set_message_flag(message_id, row["mailbox_url"], colour)
 
         if result["success"]:
             color_emoji = {"red": "🔴", "orange": "🟠", "yellow": "🟡", "green": "🟢",
-                          "blue": "🔵", "purple": "🟣", "gray": "⚪", "grey": "⚪"}.get(color.lower(), "🚩")
-            return f"{color_emoji} Flagged {color}: {row['subject_text'][:50]}"
+                          "blue": "🔵", "purple": "🟣", "gray": "⚪"}.get(colour, "🚩")
+            label = next((name for fc, name in flag_names.items()
+                          if DEFAULT_FLAG_COLORS.get(fc, "").lower() == colour), colour)
+            shown = colour if label.lower() == colour else f"{colour} ({label})"
+            return f"{color_emoji} Flagged {shown}: {row['subject_text'][:50]}"
         else:
             return f"Failed: {result['message']}"
 

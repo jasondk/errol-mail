@@ -170,7 +170,7 @@ python server.py --test
 |------|-------------|--------------|
 | `mark_email_read(message_id)` | Mark as read | No |
 | `mark_email_unread(message_id)` | Mark as unread | No |
-| `set_email_flag(message_id, color)` | Set flag color | No |
+| `set_email_flag(message_id, color)` | Set flag color, by color or by your flag label | No |
 | `clear_email_flag(message_id)` | Remove flag | No |
 
 ### Server-Side Tools

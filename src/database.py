@@ -112,6 +112,31 @@ def get_flag_names() -> Dict[int, str]:
     return _FLAG_NAMES_CACHE
 
 
+def flag_color_name(color: str, flag_names: Dict[int, str]) -> Optional[str]:
+    """
+    Turn a colour name or one of the user's flag labels into a colour name.
+
+    Args:
+        color: A colour (red ... gray, or grey) or a flag label, any case
+        flag_names: flag_color (1-7) -> label, as returned by get_flag_names()
+
+    Returns:
+        Lower-case colour name ("red" ... "gray"), or None if nothing matches.
+        Labels must match in full: a partial label is too easy to misread
+        when the result changes a message.
+    """
+    wanted = color.strip().lower()
+    if wanted == "grey":
+        wanted = "gray"
+    colours = {fc: name.lower() for fc, name in DEFAULT_FLAG_COLORS.items() if name}
+    if wanted in colours.values():
+        return wanted
+    for fc, label in flag_names.items():
+        if label.strip().lower() == wanted and fc in colours:
+            return colours[fc]
+    return None
+
+
 def clear_flag_names_cache() -> None:
     """Clear the flag names cache to force a refresh on next call."""
     global _FLAG_NAMES_CACHE
