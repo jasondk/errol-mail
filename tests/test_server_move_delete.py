@@ -79,3 +79,11 @@ def test_recheck_tool(tools, mail_db):
 def test_tools_take_a_single_id_as_well_as_a_list(tools):
     assert "| 101 |" in tools.move_emails(101, EX_ARCHIVE)
     assert "| 102 |" in tools.delete_emails(102)
+
+
+def test_nothing_moved_does_not_claim_confirmation(tools):
+    tools.fake.mode = "nothing"
+    out = tools.move_emails([101], EX_ARCHIVE)
+    assert "Confirmed in Mail's database" not in out and "not moved" in out
+    tools.fake.mode = "normal"
+    assert "Confirmed in Mail's database" in tools.move_emails([102], EX_ARCHIVE)

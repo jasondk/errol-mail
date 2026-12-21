@@ -666,7 +666,10 @@ def act_on_messages(verb: str, account_id: str, mailbox_path: str, message_ids: 
         return {"ok": False, "timed_out": False, "message": f"Invalid request: {verb}"}
 
     source = f'mailbox "{applescript_text(mailbox_path)}" of account id "{applescript_text(account_id)}"'
-    ids = [int(message_id) for message_id in message_ids]
+    try:
+        ids = [int(message_id) for message_id in message_ids]
+    except (TypeError, ValueError):
+        return {"ok": False, "timed_out": False, "message": "Invalid request: message IDs must be numbers"}
     if len(ids) == 1:
         target = f"«class mssg» id {ids[0]} of {source}"
     else:
@@ -691,7 +694,9 @@ end timeout
 return "SUCCESS"
 '''
     success, result = run_applescript(script, timeout=timeout, operation=f"{verb}_{len(ids)}_messages")
-    return {"ok": success, "timed_out": (not success and "timed out" in result.lower()), "message": result}
+    # -1712 is AppleScript's "AppleEvent timed out", whatever language the message is in
+    timed_out = not success and ("timed out" in result.lower() or "-1712" in result)
+    return {"ok": success, "timed_out": timed_out, "message": result}
 
 
 def minimize_mail() -> Dict[str, Any]:

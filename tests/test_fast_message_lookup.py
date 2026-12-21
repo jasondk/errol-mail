@@ -113,3 +113,16 @@ def test_timeout_is_told_apart_from_an_error(monkeypatch):
     assert applescript_helper.act_on_messages("delete", "A", "Inbox", [7])["timed_out"] is True
     monkeypatch.setattr(applescript_helper, "run_applescript", lambda *a, **k: (False, "Mail got an error"))
     assert applescript_helper.act_on_messages("delete", "A", "Inbox", [7])["timed_out"] is False
+
+
+def test_ids_that_are_not_numbers_never_reach_a_script(scripts):
+    answer = applescript_helper.act_on_messages("delete", "A", "Inbox", ["7 or id > 0"])
+    assert answer["ok"] is False and scripts == []
+
+
+def test_applescript_timeout_error_number_counts_as_a_timeout(monkeypatch):
+    monkeypatch.setattr(applescript_helper, "run_applescript",
+                        lambda *a, **k: (False, "execution error: Mail got an error: AppleEvent timed out. (-1712)"))
+    assert applescript_helper.act_on_messages("delete", "A", "Inbox", [7])["timed_out"] is True
+    monkeypatch.setattr(applescript_helper, "run_applescript", lambda *a, **k: (False, "Fehler (-1712)"))
+    assert applescript_helper.act_on_messages("delete", "A", "Inbox", [7])["timed_out"] is True

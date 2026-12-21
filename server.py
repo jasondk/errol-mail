@@ -1696,6 +1696,15 @@ def _outcome_table(outcomes) -> List[str]:
     return lines
 
 
+def _result_footer(result, changed: int) -> List[str]:
+    lines = []
+    if changed:
+        lines += ["", RECHECK_HINT]
+    if result.log_error:
+        lines += ["", f"Warning: {escape_markdown(result.log_error)}; these changes are not in Errol's action log."]
+    return lines
+
+
 @mcp.tool()
 @log_tool_call
 def move_emails(message_ids: List[int], destination_mailbox_id: int, allow_other_account: bool = False) -> str:
@@ -1718,8 +1727,10 @@ def move_emails(message_ids: List[int], destination_mailbox_id: int, allow_other
 
     Limits: messages in a Gmail account cannot be moved (Mail can only add a label
     there; use delete_emails or Gmail's own tools). Moves into Trash, Junk, Drafts
-    or Outbox are refused (use delete_emails for Trash). Moving a message into an
-    inbox can raise a new-mail notification. A move takes 2 to 25 seconds.
+    or Outbox are refused (use delete_emails for Trash). A refusal applies to the
+    whole call: nothing is moved. Moving a message into an inbox can raise a new-mail
+    notification. A move usually takes 2 to 25 seconds per message; one call stops
+    starting new work after about 150 seconds and reports the rest as "not attempted".
     """
     try:
         result = move_messages(MailDatabase(), _as_id_list(message_ids), int(destination_mailbox_id),
@@ -1733,7 +1744,7 @@ def move_emails(message_ids: List[int], destination_mailbox_id: int, allow_other
         lines.append(f"Destination: {escape_markdown(first.to_folder)} ({escape_markdown(first.to_account)})")
         lines.append("")
         lines += _outcome_table(result.outcomes)
-        lines += ["", RECHECK_HINT]
+        lines += _result_footer(result, moved)
         return "\n".join(lines)
     except (MailDatabaseError, ValueError, TypeError) as e:
         return f"Not moved. Error: {e}"
@@ -1765,7 +1776,7 @@ def delete_emails(message_ids: List[int]) -> str:
         total = len(result.outcomes)
         lines = [f"# Deleted {deleted} of {total} message{'s' if total != 1 else ''} (moved to Trash)", ""]
         lines += _outcome_table(result.outcomes)
-        lines += ["", RECHECK_HINT]
+        lines += _result_footer(result, deleted)
         return "\n".join(lines)
     except (MailDatabaseError, ValueError, TypeError) as e:
         return f"Not deleted. Error: {e}"
@@ -1789,7 +1800,7 @@ def check_recent_changes(hours: int = 24) -> str:
         checks = recheck_changes(MailDatabase(), hours=hours)
         if not checks:
             return f"No moves or deletes logged in the last {hours} hours."
-        gone = [c for c in checks if not c.still_there]
+        gone = [c for c in checks if c.verdict == "NOT there"]
         if gone:
             header = f"# Changes in the last {hours} hours ({len(checks)}): {len(gone)} of {len(checks)} no longer where it was put"
         else:
@@ -1800,7 +1811,7 @@ def check_recent_changes(hours: int = 24) -> str:
             action = "move" if c.tool == "move_emails" else "delete"
             new_id = c.new_id if c.new_id is not None else ""
             lines.append(f"| {c.time[:19].replace('T', ' ')} | {action} | {c.old_id} | {new_id} "
-                         f"| {escape_markdown(c.expected_folder)} | {'still there' if c.still_there else 'NOT there'} "
+                         f"| {escape_markdown(c.expected_folder)} | {c.verdict} "
                          f"| {escape_markdown(c.now)} |")
         return "\n".join(lines)
     except MailDatabaseError as e:

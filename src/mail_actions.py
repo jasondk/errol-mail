@@ -22,7 +22,9 @@ Facts this module is built on, all observed in those trials:
 """
 
 import json
+import math
 import os
+import sqlite3
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -77,6 +79,7 @@ class Outcome:
 class ActionResult:
     refused: Optional[str] = None
     outcomes: List[Outcome] = field(default_factory=list)
+    log_error: str = ""           # set when the action log could not be written
 
 
 @dataclass
@@ -88,6 +91,20 @@ class Check:
     expected_folder: str
     still_there: bool
     now: str
+    verdict: str = ""             # still there | NOT there | arrived after the timeout | never arrived
+
+
+def _label_mailbox_ids(db: MailDatabase) -> Set[int]:
+    """
+    Mailboxes that hold messages through label rows (Gmail folders).
+
+    A database with no labels table has none. Any other failure is raised:
+    callers that must tell Gmail apart may not treat "could not read" as "none".
+    """
+    with db.connection() as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='labels'").fetchone():
+            return set()
+        return {row[0] for row in conn.execute("SELECT DISTINCT mailbox_id FROM labels")}
 
 
 class _Mailboxes:
@@ -95,8 +112,11 @@ class _Mailboxes:
 
     def __init__(self, db: MailDatabase):
         self.by_id: Dict[int, Dict[str, Any]] = {mb["id"]: mb for mb in db.get_mailboxes()}
-        with_labels = db.label_mailbox_ids(list(self.by_id))
-        self.label_accounts = {self.account(i).lower() for i in with_labels}
+        # An account keeps folders as labels if it has label rows, or Gmail's own folder names
+        self.label_accounts = {self.account(i).lower() for i in _label_mailbox_ids(db) if i in self.by_id}
+        self.label_accounts |= {self.account(i).lower() for i in self.by_id
+                                if self.path(i).lower().startswith(("[gmail]/", "[google mail]/"))}
+        self.label_accounts.discard("")
         self.account_labels = {a.id.lower(): a.label for a in get_accounts(db)}
 
     def exists(self, mailbox_id: int) -> bool:
@@ -110,6 +130,15 @@ class _Mailboxes:
 
     def account_label(self, mailbox_id: int) -> str:
         return self.account_labels.get(self.account(mailbox_id).lower(), "Unknown account")
+
+    def has_address(self, mailbox_id: int) -> bool:
+        """Can Mail be told which mailbox this is (account and folder path)?"""
+        mb = self.by_id.get(mailbox_id, {})
+        return bool(mb.get("account_uuid")) and bool(mb.get("folder_path"))
+
+    def in_trash(self, row: "Row") -> bool:
+        """Is the message in a trash folder, filed there or through a label?"""
+        return any(self.kind(mailbox_id) == "trash" for mailbox_id in row.membership)
 
     def is_local(self, mailbox_id: int) -> bool:
         return (self.by_id.get(mailbox_id, {}).get("protocol") or "") == "local"
@@ -128,11 +157,16 @@ class _Mailboxes:
             return "outgoing"
         return ""
 
-    def trash_ids(self, account_id: str) -> List[int]:
-        """Trash folders a deleted message of this account can land in: its own, or a local one."""
+    def own_trash_ids(self, account_id: str) -> List[int]:
+        """Trash folders of this account itself. Deleting is only allowed where one is known."""
         wanted = account_id.lower()
         return sorted(i for i in self.by_id
-                      if self.kind(i) == "trash" and (self.account(i).lower() == wanted or self.is_local(i)))
+                      if wanted and self.kind(i) == "trash" and self.account(i).lower() == wanted)
+
+    def trash_ids(self, account_id: str) -> List[int]:
+        """Where a deleted message of this account can land: its own trash, or an On My Mac one."""
+        return sorted(set(self.own_trash_ids(account_id)) |
+                      {i for i in self.by_id if self.kind(i) == "trash" and self.is_local(i)})
 
     def through(self, row: Row) -> int:
         """The mailbox a message is reached through: its INBOX label if it has one, else where it is filed."""
@@ -205,7 +239,19 @@ def _common_refusal(message_ids: List[int], found: Dict[int, Row]) -> Optional[s
     missing = [i for i in message_ids if i not in found]
     if missing:
         return f"No such message (or already deleted): {', '.join(str(i) for i in missing)}. Nothing was changed."
+    no_key = [i for i in message_ids if found[i].key is None]
+    if no_key:
+        return (f"Message(s) {_ids(no_key)} have no identifier in Mail's database that would let the result be "
+                f"confirmed. Nothing was changed.")
     return None
+
+
+def _open_mailboxes(db: MailDatabase) -> Tuple[Optional["_Mailboxes"], Optional[str]]:
+    try:
+        return _Mailboxes(db), None
+    except sqlite3.Error as exc:
+        return None, (f"Could not read Mail's labels table ({exc}), so messages in Gmail accounts cannot be told "
+                      f"apart. Nothing was changed.")
 
 
 def _dedupe(message_ids: List[int]) -> List[int]:
@@ -221,7 +267,9 @@ def move_messages(db: MailDatabase, message_ids: List[int], destination_mailbox_
                   allow_other_account: bool = False) -> ActionResult:
     """Move messages to an existing mailbox. See the module docstring for what is refused and why."""
     message_ids = _dedupe(list(message_ids or []))
-    boxes = _Mailboxes(db)
+    boxes, problem = _open_mailboxes(db)
+    if problem:
+        return ActionResult(refused=problem)
     found = _read_messages(db, message_ids[:MAX_MESSAGES_PER_CALL + 1])
     refusal = _common_refusal(message_ids, found)
     if refusal:
@@ -239,6 +287,9 @@ def move_messages(db: MailDatabase, message_ids: List[int], destination_mailbox_
         return ActionResult(refused=f"{dest_name} is a junk, spam, drafts or outbox folder; messages are not moved there.")
 
     rows = [found[i] for i in message_ids]
+    unaddressed = [r.rowid for r in rows if not boxes.has_address(boxes.through(r))]
+    if unaddressed:
+        return ActionResult(refused=f"Message(s) {_ids(unaddressed)} are in a mailbox Errol cannot address. Nothing was changed.")
     local = [r.rowid for r in rows if boxes.is_local(r.home)]
     if local:
         return ActionResult(refused=f"Message(s) {_ids(local)} are in an On My Mac mailbox; moving them is not supported.")
@@ -262,13 +313,18 @@ def move_messages(db: MailDatabase, message_ids: List[int], destination_mailbox_
 def delete_messages(db: MailDatabase, message_ids: List[int]) -> ActionResult:
     """Send messages to their account's Trash. Never permanent: a message already in Trash is refused."""
     message_ids = _dedupe(list(message_ids or []))
-    boxes = _Mailboxes(db)
+    boxes, problem = _open_mailboxes(db)
+    if problem:
+        return ActionResult(refused=problem)
     found = _read_messages(db, message_ids[:MAX_MESSAGES_PER_CALL + 1])
     refusal = _common_refusal(message_ids, found)
     if refusal:
         return ActionResult(refused=refusal)
     rows = [found[i] for i in message_ids]
-    in_trash = [r.rowid for r in rows if boxes.kind(r.home) == "trash"]
+    unaddressed = [r.rowid for r in rows if not boxes.has_address(boxes.through(r))]
+    if unaddressed:
+        return ActionResult(refused=f"Message(s) {_ids(unaddressed)} are in a mailbox Errol cannot address. Nothing was changed.")
+    in_trash = [r.rowid for r in rows if boxes.in_trash(r)]
     if in_trash:
         return ActionResult(refused=(
             f"Message(s) {_ids(in_trash)} are already in a trash folder. Deleting from Trash is permanent, "
@@ -276,10 +332,10 @@ def delete_messages(db: MailDatabase, message_ids: List[int]) -> ActionResult:
     local = [r.rowid for r in rows if boxes.is_local(r.home)]
     if local:
         return ActionResult(refused=f"Message(s) {_ids(local)} are in an On My Mac mailbox; deleting them is not supported.")
-    no_trash = [r.rowid for r in rows if not boxes.trash_ids(boxes.account(r.home))]
+    no_trash = [r.rowid for r in rows if not boxes.own_trash_ids(boxes.account(r.home))]
     if no_trash:
         return ActionResult(refused=(
-            f"No trash folder is known for the account of message(s) {_ids(no_trash)}, so a delete could not be "
+            f"No trash folder is recognised in the account of message(s) {_ids(no_trash)}, so a delete could not be "
             f"confirmed as recoverable. Nothing was changed."))
 
     return _run(db, boxes, "delete_emails", rows,
@@ -293,7 +349,7 @@ def _ids(ids: List[int]) -> str:
 def _run(db, boxes, tool, rows, destinations_for, destination_address_for) -> ActionResult:
     """Group the messages, ask Mail, confirm each group in the database, log everything."""
     verb = "move" if tool == "move_emails" else "delete"
-    done, failed, undone = ("moved", "not moved", "move") if verb == "move" else ("deleted", "not deleted", "delete")
+    done, failed = ("moved", "not moved") if verb == "move" else ("deleted", "not deleted")
     outcomes: Dict[int, Outcome] = {}
     groups: Dict[Tuple[int, Tuple[int, ...]], List[Row]] = {}
 
@@ -311,96 +367,151 @@ def _run(db, boxes, tool, rows, destinations_for, destination_address_for) -> Ac
         outcomes[row.rowid] = outcome
         groups.setdefault((source, tuple(sorted(destinations))), []).append(row)
 
-    existing_elsewhere = _copies_in_other_accounts(db, boxes, rows, destinations_for) if verb == "move" else {}
-    started = time.monotonic()
     log_extra: Dict[int, Dict[str, Any]] = {}
-
-    for (source, dest_ids), members in groups.items():
-        destinations = set(dest_ids)
-        if time.monotonic() - started >= CALL_BUDGET:
-            for row in members:
-                outcomes[row.rowid].status = "not attempted"
-                outcomes[row.rowid].note = "time limit for one call reached; send these again"
-            continue
-
-        keys = sorted({row.key for row in members})
-        before = {r.rowid for r in _read_copies(db, keys) if _arrived(r, source, destinations)}
-        ids = [row.rowid for row in members]
-        address = destination_address_for(members[0])
-        timeout = TIMEOUT_ONE if len(ids) == 1 else TIMEOUT_GROUP_BASE + TIMEOUT_GROUP_PER_MESSAGE * len(ids)
-        answer = act_on_messages(verb, boxes.account(source), boxes.path(source), ids, address, timeout)
-        problem = ""
-        if answer.get("timed_out"):
-            problem = "Mail timed out; "
-        elif not answer.get("ok"):
-            problem = f"Mail answered: {str(answer.get('message', ''))[:120]}; "
-            if len(ids) > 1:
-                # An error (never a timeout): try the ones still in place one at a time
-                still = _read_messages(db, ids)
-                errors = []
-                for message_id in ids:
-                    if message_id in still:
-                        single = act_on_messages(verb, boxes.account(source), boxes.path(source), [message_id],
-                                                 address, TIMEOUT_ONE)
-                        if not single.get("ok"):
-                            errors.append(str(single.get("message", ""))[:80])
-                problem = f"Mail answered: {errors[0]}; " if errors else ""
-
-        wait = CONFIRM_WAIT_ONE + CONFIRM_WAIT_PER_MESSAGE * (len(ids) - 1)
-        arrived = _await_arrivals(db, keys, source, destinations, before, members, wait)
-
-        for key in keys:
-            same_email = sorted((row for row in members if row.key == key), key=lambda r: r.rowid)
-            new_ids = sorted(arrived.get(key, []))
-            for position, row in enumerate(same_email):
-                outcome = outcomes[row.rowid]
-                if position < len(new_ids):
-                    outcome.status, outcome.new_id = done, new_ids[position]
-                    if verb == "delete":
-                        landed = next((r for r in _read_copies(db, [key]) if r.rowid == new_ids[position]), None)
-                        if landed is not None:
-                            outcome.to_account, outcome.to_folder = boxes.account_label(landed.home), boxes.path(landed.home)
-                    notes = []
-                    if len(same_email) > 1:
-                        notes.append("one of several copies of the same email; which new ID belongs to which copy is arbitrary")
-                    if row.rowid in existing_elsewhere:
-                        notes.append(existing_elsewhere[row.rowid]["note"])
-                        log_extra[row.rowid] = existing_elsewhere[row.rowid]["log"]
-                    outcome.note = "; ".join(notes)
-                else:
-                    outcome.status = failed
-                    outcome.note = problem + _where_now(db, boxes, row, source, destinations)
-
     ordered = [outcomes[row.rowid] for row in rows]
-    _write_log(db, boxes, tool, rows, ordered, destinations_for, log_extra)
-    return ActionResult(outcomes=ordered)
+    started = time.monotonic()
+    mail_timed_out = False
+    try:
+        existing_elsewhere = _copies_in_other_accounts(db, boxes, rows, destinations_for) if verb == "move" else {}
+        for (source, dest_ids), members in groups.items():
+            destinations = set(dest_ids)
+            remaining = CALL_BUDGET - (time.monotonic() - started)
+            if mail_timed_out or remaining <= 0:
+                reason = ("Mail timed out earlier in this call; not attempted" if mail_timed_out
+                          else "time limit for one call reached; send these again")
+                for row in members:
+                    outcomes[row.rowid].status, outcomes[row.rowid].note = "not attempted", reason
+                continue
+
+            problem = ""
+            try:
+                keys = sorted({row.key for row in members})
+                before = {r.rowid for r in _read_copies(db, keys) if _arrived(r, source, destinations)}
+                ids = [row.rowid for row in members]
+                address = destination_address_for(members[0])
+                wanted = TIMEOUT_ONE if len(ids) == 1 else TIMEOUT_GROUP_BASE + TIMEOUT_GROUP_PER_MESSAGE * len(ids)
+                timeout = min(wanted, max(20, math.ceil(remaining)))
+                answer = act_on_messages(verb, boxes.account(source), boxes.path(source), ids, address, timeout)
+                if answer.get("timed_out"):
+                    mail_timed_out = True
+                    problem = "Mail timed out; "
+                elif not answer.get("ok"):
+                    problem = f"Mail answered: {str(answer.get('message', ''))[:120]}; "
+                    if len(ids) > 1:
+                        # An error, never a timeout: try the ones still in place one at a time,
+                        # stopping at the first timeout or when the call's time is used up
+                        problem = ""
+                        still = _read_messages(db, ids)
+                        for message_id in ids:
+                            if message_id not in still:
+                                continue
+                            if time.monotonic() - started >= CALL_BUDGET:
+                                problem = "time limit for one call reached; "
+                                break
+                            single = act_on_messages(verb, boxes.account(source), boxes.path(source), [message_id],
+                                                     address, TIMEOUT_ONE)
+                            if single.get("timed_out"):
+                                mail_timed_out = True
+                                problem = "Mail timed out; "
+                                break
+                            if not single.get("ok"):
+                                problem = f"Mail answered: {str(single.get('message', ''))[:120]}; "
+
+                wait = CONFIRM_WAIT_ONE + CONFIRM_WAIT_PER_MESSAGE * (len(ids) - 1)
+                merging = verb == "move"
+                arrived, left, held = _await_result(db, keys, source, destinations, before, members, wait, merging)
+                _settle_group(db, boxes, verb, done, failed, members, keys, source, destinations, arrived, left, held,
+                              outcomes, problem, existing_elsewhere, log_extra)
+            except (sqlite3.Error, OSError) as exc:
+                # Mail may already have acted. Say so; never let this hide the attempt or stop the log.
+                for row in members:
+                    if outcomes[row.rowid].status not in (done, "already there"):
+                        outcomes[row.rowid].status = failed
+                        outcomes[row.rowid].note = (f"{problem}Mail was asked, but the result could not be confirmed "
+                                                    f"({exc}); look for the message before trying again")
+    finally:
+        log_error = _write_log(db, boxes, tool, rows, ordered, destinations_for, log_extra)
+    return ActionResult(outcomes=ordered, log_error=log_error)
 
 
-def _await_arrivals(db, keys, source, destinations, before, members, wait) -> Dict[int, List[int]]:
+def _await_result(db, keys, source, destinations, before, members, wait, merging):
     """
-    Rows that are newly in a destination, per email key. Polls until every
-    message of the group is accounted for or `wait` runs out, then looks once
-    more after RECHECK_DELAY: only what is still there counts.
+    What the database shows after Mail was asked, per email key:
+      arrived: rows newly in a destination
+      left:    original rows no longer in the source
+      held:    rows of that email that were in a destination already and still are
+    Polls until every message of the group is accounted for or `wait` runs
+    out, then looks once more after RECHECK_DELAY: only what is still so counts.
     """
-    wanted = {key: sum(1 for row in members if row.key == key) for key in keys}
+    wanted = {key: [row.rowid for row in members if row.key == key] for key in keys}
 
-    def gained() -> Dict[int, List[int]]:
-        result: Dict[int, List[int]] = {}
+    def look():
+        arrived: Dict[int, List[int]] = {key: [] for key in keys}
+        held: Dict[int, List[int]] = {key: [] for key in keys}
+        present: Dict[int, Row] = {}
         for row in _read_copies(db, keys):
-            if row.rowid not in before and _arrived(row, source, destinations):
-                result.setdefault(row.key, []).append(row.rowid)
-        return result
+            present[row.rowid] = row
+            if _arrived(row, source, destinations):
+                (held if row.rowid in before else arrived)[row.key].append(row.rowid)
+        left = {key: [rowid for rowid in originals
+                      if rowid not in present or (rowid not in before and _arrived(present[rowid], source, destinations))]
+                for key, originals in wanted.items()}
+        return arrived, left, held
+
+    def settled(arrived, left, held) -> bool:
+        return all(len(left[key]) == len(originals) and
+                   (len(arrived[key]) >= len(originals) or (merging and held[key]))
+                   for key, originals in wanted.items())
 
     deadline = time.monotonic() + wait
-    while True:
-        now = gained()
-        if all(len(now.get(key, [])) >= count for key, count in wanted.items()):
-            break
-        if time.monotonic() >= deadline:
-            break
+    while not settled(*look()) and time.monotonic() < deadline:
         time.sleep(POLL_INTERVAL)
     time.sleep(RECHECK_DELAY)
-    return gained()
+    return look()
+
+
+def _settle_group(db, boxes, verb, done, failed, members, keys, source, destinations, arrived, left, held,
+                  outcomes, problem, existing_elsewhere, log_extra) -> None:
+    """Turn what the database shows into one outcome per message."""
+    current = {r.rowid: r for r in _read_copies(db, keys)}
+    for key in keys:
+        same_email = sorted((row for row in members if row.key == key), key=lambda r: r.rowid)
+        new_ids = sorted(arrived[key])
+        gone = [row for row in same_email if row.rowid in left[key]]
+        stayed = [row for row in same_email if row.rowid not in left[key]]
+
+        for row in gone:
+            outcome = outcomes[row.rowid]
+            notes = []
+            if new_ids:
+                outcome.status, outcome.new_id = done, new_ids.pop(0)
+            elif verb == "move" and held[key]:
+                # The destination already had this email and no new row appeared: one message now (Gmail does this)
+                outcome.status, outcome.new_id = done, sorted(held[key])[0]
+                notes.append("merged with a copy of this email that was already in the destination")
+            else:
+                outcome.status = failed
+                outcome.note = (problem + "it left its folder but was not found in the destination; "
+                                + _where_now(db, boxes, row, source, destinations))
+                continue
+            landed = current.get(outcome.new_id)
+            if verb == "delete" and landed is not None:
+                outcome.to_account, outcome.to_folder = boxes.account_label(landed.home), boxes.path(landed.home)
+            if len(same_email) > 1:
+                notes.append("one of several copies of the same email; which new ID belongs to which copy is arbitrary")
+            if row.rowid in existing_elsewhere:
+                notes.append(existing_elsewhere[row.rowid]["note"])
+                log_extra[row.rowid] = existing_elsewhere[row.rowid]["log"]
+            outcome.note = "; ".join(notes)
+
+        for row in stayed:
+            outcome = outcomes[row.rowid]
+            outcome.status = failed
+            if new_ids:
+                outcome.note = (f"{problem}Mail put a copy in the destination (ID {new_ids.pop(0)}) but the original is "
+                                f"{_where_now(db, boxes, row, source, destinations)}")
+            else:
+                outcome.note = problem + _where_now(db, boxes, row, source, destinations)
 
 
 def _where_now(db, boxes, row, source, destinations) -> str:
@@ -445,8 +556,12 @@ def action_log_path() -> Path:
     return Path.home() / "Library" / "Logs" / "errol-mail" / ACTION_LOG_NAME
 
 
-def _write_log(db, boxes, tool, rows, outcomes, destinations_for, extra) -> None:
-    """One JSON line per message: enough to trace and undo a change by hand. No mail content."""
+def _write_log(db, boxes, tool, rows, outcomes, destinations_for, extra) -> str:
+    """
+    One JSON line per message: enough to trace and undo a change by hand.
+    Holds IDs, folder and account names and Mail's own error text; no
+    subject, sender or body. Returns "" or why the log could not be written.
+    """
     headers = _message_id_headers(db, [row.key for row in rows])
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     path = action_log_path()
@@ -463,16 +578,19 @@ def _write_log(db, boxes, tool, rows, outcomes, destinations_for, extra) -> None
                 }
                 entry.update(extra.get(row.rowid, {}))
                 log.write(json.dumps(entry, ensure_ascii=False) + "\n")
-    except OSError:
-        pass  # a log that cannot be written must not undo a move that happened
+    except OSError as exc:
+        return f"the action log could not be written ({exc})"  # must not undo or hide a move that happened
+    return ""
 
 
 def check_recent_changes(db: MailDatabase, hours: float = 24) -> List[Check]:
     """
-    Re-check logged moves and deletes: is the email still where it was put?
+    Re-check logged moves and deletes: is the message still where it was put?
 
     Mail's database can show a change and lose it again when the server
-    disagrees, minutes later. This reads the action log and looks again.
+    disagrees, minutes later. This reads the action log and looks again:
+    at the logged new ID for a change that was confirmed, and for a late
+    arrival where Mail had timed out. Unreadable log lines are skipped.
     """
     path = action_log_path()
     if not path.exists():
@@ -480,20 +598,38 @@ def check_recent_changes(db: MailDatabase, hours: float = 24) -> List[Check]:
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
     boxes = _Mailboxes(db)
     checks: List[Check] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_bytes().decode("utf-8", errors="replace").splitlines():
         try:
             entry = json.loads(line)
             when = datetime.fromisoformat(entry["time"])
-        except (ValueError, KeyError, TypeError):
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            key, result = entry["key"], entry.get("result")
+            expected = {int(i) for i in entry.get("to_mailbox_ids") or []}
+            if not isinstance(key, int) or not expected:
+                continue
+        except (ValueError, KeyError, TypeError, AttributeError):
             continue
-        if when <= cutoff or entry.get("result") not in ("moved", "deleted"):
+        timed_out = result in ("not moved", "not deleted") and "timed out" in str(entry.get("note", ""))
+        if when <= cutoff or not (result in ("moved", "deleted") or timed_out):
             continue
-        expected = set(entry.get("to_mailbox_ids") or [])
-        copies = _read_copies(db, [entry.get("key")])
-        still = any(row.membership & expected for row in copies)
+
+        copies = _read_copies(db, [key])
+        there = sorted(row.rowid for row in copies if row.membership & expected)
+        new_id = entry.get("new_id") if isinstance(entry.get("new_id"), int) else None
+        if timed_out:
+            still = bool(there)
+            verdict = "arrived after the timeout" if still else "never arrived"
+            new_id = there[0] if still else None
+        elif new_id is not None:
+            still = new_id in there
+            verdict = "still there" if still else "NOT there"
+        else:
+            still = bool(there)
+            verdict = "still there" if still else "NOT there"
         now_in = sorted({f"'{boxes.path(boxes.through(row))}' ({boxes.account_label(row.home)})" for row in copies})
         checks.append(Check(
-            time=entry["time"], tool=entry.get("tool", ""), old_id=entry.get("old_id"), new_id=entry.get("new_id"),
-            expected_folder=entry.get("to_folder", ""), still_there=still,
-            now=", ".join(now_in) if now_in else "no copy left in Mail's database"))
+            time=when.isoformat(timespec="seconds"), tool=str(entry.get("tool", "")), old_id=entry.get("old_id"),
+            new_id=new_id, expected_folder=str(entry.get("to_folder", "")), still_there=still,
+            now=", ".join(now_in) if now_in else "no copy left in Mail's database", verdict=verdict))
     return checks

@@ -34,7 +34,10 @@ class FakeMail:
     def __init__(self, db_path):
         self.db_path = db_path
         self.calls = []
-        self.mode = "normal"          # normal | bounce | nothing | error | timeout | error_on_groups
+        # normal | bounce | late_bounce | nothing | copy | renumber_existing | error | timeout
+        # | error_on_groups | error_after_partial | timeout_on_singles
+        self.mode = "normal"
+        self.timers = []
         self.next_rowid = 9000
         self.trash = {EXCH: EX_TRASH, GMAIL: GM_TRASH, ICLOUD: IC_TRASH}
         self.mailbox_by_name = {}
@@ -55,11 +58,16 @@ class FakeMail:
         row = conn.execute(f"SELECT {mail_actions_columns()} FROM messages WHERE ROWID = ?", (rowid,)).fetchone()
         conn.execute("DELETE FROM messages WHERE ROWID = ?", (rowid,))
         conn.execute("DELETE FROM labels WHERE message_id = ?", (rowid,))
-        self.next_rowid += 1
         home = target_mailbox
         label = None
         if target_mailbox in (GM_INBOX, GM_SENT):    # Gmail folders are labels on a message filed under All Mail
             home, label = GM_ALL, target_mailbox
+            held = conn.execute("SELECT ROWID FROM messages WHERE global_message_id = ? AND mailbox = ?",
+                                (row[4], GM_ALL)).fetchone()
+            if held:                                  # Gmail keeps one message per email: it merges
+                conn.execute("INSERT INTO labels VALUES (?, ?)", (held[0], label))
+                return held[0]
+        self.next_rowid += 1
         conn.execute(f"INSERT INTO messages (ROWID, {mail_actions_columns()}) VALUES (?, ?, ?, ?, ?, ?, ?)",
                      (self.next_rowid, home) + tuple(row[1:]))
         if label:
@@ -68,28 +76,54 @@ class FakeMail:
 
     def __call__(self, verb, account_id, mailbox_path, message_ids, destination=None, timeout=60):
         self.calls.append({"verb": verb, "account": account_id, "mailbox": mailbox_path,
-                           "ids": list(message_ids), "destination": destination})
-        if self.mode == "timeout":
-            return {"ok": False, "timed_out": True, "message": "AppleScript execution timed out"}
-        if self.mode == "error" or (self.mode == "error_on_groups" and len(message_ids) > 1):
-            return {"ok": False, "timed_out": False, "message": "Mail got an error: AppleEvent handler failed."}
+                           "ids": list(message_ids), "destination": destination, "timeout": timeout})
+        timed_out = {"ok": False, "timed_out": True, "message": "AppleScript execution timed out"}
+        error = {"ok": False, "timed_out": False, "message": "Mail got an error: AppleEvent handler failed."}
+        if self.mode == "timeout" or (self.mode == "timeout_on_singles" and len(message_ids) == 1):
+            return timed_out
+        if self.mode == "error" or (self.mode in ("error_on_groups", "timeout_on_singles") and len(message_ids) > 1):
+            return error
         if self.mode == "nothing":
             return {"ok": True, "timed_out": False, "message": "SUCCESS"}
         conn = self._conn()
         try:
             source = self._mailbox_id(conn, account_id, mailbox_path)
-            for rowid in message_ids:
-                if verb == "delete":
-                    target = self.trash[account_id]
-                else:
-                    target = self._mailbox_id(conn, destination[0], destination[1])
+            target = self.trash[account_id] if verb == "delete" else self._mailbox_id(conn, destination[0], destination[1])
+            if self.mode == "renumber_existing":       # nothing happens to the message; a copy already there is re-filed
+                for (held,) in conn.execute("SELECT ROWID FROM messages WHERE mailbox = ?", (target,)).fetchall():
+                    self._relocate(conn, held, target)
+                conn.commit()
+                return {"ok": True, "timed_out": False, "message": "SUCCESS"}
+            acted = message_ids[:1] if (self.mode == "error_after_partial" and len(message_ids) > 1) else message_ids
+            for rowid in acted:
+                if self.mode == "copy":                # the original stays; a copy appears in the destination
+                    row = conn.execute(f"SELECT {mail_actions_columns()} FROM messages WHERE ROWID = ?", (rowid,)).fetchone()
+                    self.next_rowid += 1
+                    conn.execute(f"INSERT INTO messages (ROWID, {mail_actions_columns()}) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                 (self.next_rowid, target) + tuple(row[1:]))
+                    continue
                 new_rowid = self._relocate(conn, rowid, target)
                 if self.mode == "bounce":
                     self._relocate(conn, new_rowid, source)
+                if self.mode == "late_bounce":         # looks done, then comes back a moment later
+                    import threading
+                    timer = threading.Timer(0.06, self._bounce_later, (new_rowid, source))
+                    self.timers.append(timer)
+                    timer.start()
             conn.commit()
         finally:
             conn.close()
+        if self.mode == "error_after_partial" and len(message_ids) > 1:
+            return error
         return {"ok": True, "timed_out": False, "message": "SUCCESS"}
+
+    def _bounce_later(self, rowid, source):
+        conn = self._conn()
+        try:
+            self._relocate(conn, rowid, source)
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def mail_actions_columns():
@@ -355,3 +389,213 @@ def test_on_my_mac_mailboxes_are_neither_source_nor_destination(mail):
     assert out_of.refused and "moving them is not supported" in out_of.refused
     assert mail_actions.delete_messages(mail.db, [190]).refused
     assert mail.calls == []
+
+
+# --- findings of the code review (2026-12-21) -----------------------------------------------------
+
+def _insert(db, rowid, mailbox, key, deleted=0):
+    conn = sqlite3.connect(db.db_path)
+    conn.execute("INSERT INTO messages (ROWID, mailbox, sender, subject, date_received, global_message_id, deleted) "
+                 "VALUES (?, ?, 1, 101, 5, ?, ?)", (rowid, mailbox, key, deleted))
+    conn.commit()
+    conn.close()
+
+
+def test_a_copy_in_the_destination_with_the_original_left_behind_is_not_a_move(mail):
+    mail.mode = "copy"
+    outcome = mail_actions.move_messages(mail.db, [101], EX_ARCHIVE).outcomes[0]
+    assert outcome.status == "not moved" and outcome.new_id is None
+    assert "copy" in outcome.note and "still in 'Inbox'" in outcome.note
+    assert where(mail.db, 101) == EX_INBOX
+
+
+def test_an_existing_destination_copy_changing_its_id_is_not_a_move(mail):
+    _insert(mail.db, 171, EX_ARCHIVE, 101)             # the same email is already in Archive
+    mail.mode = "renumber_existing"
+    outcome = mail_actions.move_messages(mail.db, [101], EX_ARCHIVE).outcomes[0]
+    assert outcome.status == "not moved" and where(mail.db, 101) == EX_INBOX
+
+
+def test_a_move_that_comes_back_a_moment_later_is_caught_by_the_second_look(mail, monkeypatch):
+    monkeypatch.setattr(mail_actions, "RECHECK_DELAY", 0.25)
+    mail.mode = "late_bounce"
+    outcome = mail_actions.move_messages(mail.db, [101], EX_ARCHIVE).outcomes[0]
+    for timer in mail.timers:
+        timer.join()
+    assert outcome.status == "not moved" and outcome.new_id is None
+
+
+def test_rows_marked_deleted_do_not_count(mail):
+    _insert(mail.db, 172, EX_INBOX, 5000, deleted=1)
+    assert "172" in mail_actions.move_messages(mail.db, [172], EX_ARCHIVE).refused
+    _insert(mail.db, 173, EX_ARCHIVE, 101, deleted=1)   # a deleted leftover of the same email in the destination
+    mail.mode = "nothing"
+    assert mail_actions.move_messages(mail.db, [101], EX_ARCHIVE).outcomes[0].status == "not moved"
+
+
+def test_message_without_a_key_is_refused_before_anything_is_sent(mail):
+    _insert(mail.db, 174, EX_INBOX, None)
+    for result in (mail_actions.move_messages(mail.db, [101, 174], EX_ARCHIVE), mail_actions.delete_messages(mail.db, [104, 174])):
+        assert result.refused and "174" in result.refused
+    assert mail.calls == []
+
+
+def test_an_error_while_confirming_still_reports_and_logs(mail, monkeypatch):
+    real = mail_actions._read_copies
+    state = {"calls": 0}
+
+    def flaky(db, keys):
+        state["calls"] += 1
+        if state["calls"] == 3:
+            raise sqlite3.OperationalError("database is locked")
+        return real(db, keys)
+
+    monkeypatch.setattr(mail_actions, "_read_copies", flaky)
+    result = mail_actions.move_messages(mail.db, [101], EX_ARCHIVE)
+    outcome = result.outcomes[0]
+    assert outcome.status == "not moved" and "could not be confirmed" in outcome.note and "database is locked" in outcome.note
+    lines = [json.loads(line) for line in mail.log.read_text().splitlines()]
+    assert lines[-1]["old_id"] == 101 and lines[-1]["result"] == "not moved"
+
+
+def test_failures_are_logged_too(mail):
+    mail.mode = "nothing"
+    mail_actions.move_messages(mail.db, [101], EX_ARCHIVE)
+    entry = json.loads(mail.log.read_text().splitlines()[-1])
+    assert (entry["result"], entry["new_id"]) == ("not moved", None)
+
+
+def test_gmail_is_recognised_by_its_folder_names_when_labels_cannot_be_read(mail, monkeypatch):
+    monkeypatch.setattr(mail_actions, "_label_mailbox_ids", lambda db: set())     # as if the labels table were empty
+    result = mail_actions.move_messages(mail.db, [201], GM_SENT)
+    assert result.refused and "Gmail" in result.refused and mail.calls == []
+
+
+def test_move_is_refused_when_the_labels_table_cannot_be_read(mail, monkeypatch):
+    def broken(db):
+        raise sqlite3.OperationalError("no such column: mailbox_id")
+    monkeypatch.setattr(mail_actions, "_label_mailbox_ids", broken)
+    result = mail_actions.move_messages(mail.db, [101], EX_ARCHIVE)
+    assert result.refused and "labels" in result.refused and mail.calls == []
+
+
+def test_delete_needs_a_trash_folder_in_the_messages_own_account(mail):
+    add_mailbox(mail.db.db_path, 24, f"local://{LOCAL}/Deleted%20Messages")      # a local trash does not count
+    result = mail_actions.delete_messages(mail.db, [401])                         # account OTHER has no trash folder
+    assert result.refused and "trash folder" in result.refused and mail.calls == []
+
+
+def test_delete_refuses_a_message_labelled_trash(mail):
+    conn = sqlite3.connect(mail.db.db_path)
+    conn.execute("INSERT INTO labels VALUES (204, ?)", (GM_TRASH,))               # filed under All Mail, labelled Trash
+    conn.commit()
+    conn.close()
+    result = mail_actions.delete_messages(mail.db, [204])
+    assert result.refused and "permanent" in result.refused and mail.calls == []
+
+
+def test_delete_landing_in_a_local_trash_is_still_confirmed(mail):
+    add_mailbox(mail.db.db_path, 24, f"local://{LOCAL}/Deleted%20Messages")
+    mail.trash[ICLOUD] = 24                                                       # this account's deletes go to On My Mac
+    outcome = mail_actions.delete_messages(mail.db, [301]).outcomes[0]
+    assert outcome.status == "deleted" and where(mail.db, outcome.new_id) == 24
+
+
+def test_fallback_only_sends_what_is_still_in_place(mail):
+    mail.mode = "error_after_partial"
+    add_message(mail.db.db_path, 150, EX_INBOX, "a@x.example")
+    result = mail_actions.move_messages(mail.db, [101, 150], EX_ARCHIVE)
+    assert [c["ids"] for c in mail.calls] == [[101, 150], [150]]
+    assert sorted(o.status for o in result.outcomes) == ["moved", "moved"]
+
+
+def test_fallback_stops_at_the_first_timeout_and_later_groups_are_not_started(mail):
+    mail.mode = "timeout_on_singles"
+    add_message(mail.db.db_path, 150, EX_INBOX, "a@x.example")
+    add_message(mail.db.db_path, 151, EX_INBOX, "b@x.example")
+    result = mail_actions.move_messages(mail.db, [101, 150, 151, 104], EX_ARCHIVE)   # 104 is a second group (Sent Items)
+    assert [c["ids"] for c in mail.calls] == [[101, 150, 151], [101]]
+    statuses = by_old_id(result.outcomes)
+    assert statuses[104].status == "not attempted" and "timed out" in statuses[104].note
+    assert all(statuses[i].status == "not moved" for i in (101, 150, 151))
+
+
+def test_timeouts_given_to_mail_stay_within_the_call_budget(mail, monkeypatch):
+    for extra in range(150, 160):
+        add_message(mail.db.db_path, extra, EX_INBOX, f"s{extra}@x.example")
+    mail_actions.move_messages(mail.db, [101], EX_ARCHIVE)
+    assert mail.calls[-1]["timeout"] == 60
+    monkeypatch.setattr(mail_actions, "CALL_BUDGET", 100.0)
+    mail_actions.move_messages(mail.db, list(range(150, 160)), EX_ARCHIVE)
+    assert mail.calls[-1]["timeout"] == 100                                       # 30 + 10 x 10 = 130, capped by the budget
+
+
+def test_drafts_and_outbox_are_not_destinations(mail):
+    add_mailbox(mail.db.db_path, 25, f"ews://{EXCH}/Drafts")
+    assert "drafts" in mail_actions.move_messages(mail.db, [101], 25).refused
+    assert mail.calls == []
+
+
+def test_message_in_a_mailbox_without_an_address_is_refused(mail):
+    add_message(mail.db.db_path, 191, 14, "a@x.example")                          # mailbox 14 has no URL
+    for result in (mail_actions.move_messages(mail.db, [191], EX_ARCHIVE, allow_other_account=True),
+                   mail_actions.delete_messages(mail.db, [191])):
+        assert result.refused and "191" in result.refused
+    assert mail.calls == []
+
+
+def test_moving_into_gmail_where_the_email_already_is_reports_a_merge(mail):
+    _insert(mail.db, 175, GM_ALL, 101)                                            # Gmail already holds this email
+    outcome = mail_actions.move_messages(mail.db, [101], GM_INBOX, allow_other_account=True).outcomes[0]
+    assert outcome.status == "moved" and outcome.new_id == 175
+    assert "merged" in outcome.note and where(mail.db, 101) is None
+
+
+def test_recheck_goes_by_the_logged_new_id_not_by_any_copy(mail):
+    _insert(mail.db, 176, EX_ARCHIVE, 101)                                        # another copy of the email sits in Archive
+    moved = mail_actions.move_messages(mail.db, [101], EX_ARCHIVE).outcomes[0]
+    assert moved.status == "moved"
+    conn = sqlite3.connect(mail.db.db_path)
+    conn.execute("UPDATE messages SET mailbox = ? WHERE ROWID = ?", (EX_INBOX, moved.new_id))
+    conn.commit()
+    conn.close()
+    assert mail_actions.check_recent_changes(mail.db)[0].still_there is False
+
+
+def test_recheck_reports_a_move_that_finished_after_its_timeout(mail):
+    mail.mode = "timeout"
+    mail_actions.move_messages(mail.db, [101], EX_ARCHIVE)
+    conn = sqlite3.connect(mail.db.db_path)                                        # Mail finishes the move after all
+    conn.execute("UPDATE messages SET ROWID = 9100, mailbox = ? WHERE ROWID = 101", (EX_ARCHIVE,))
+    conn.commit()
+    conn.close()
+    check = mail_actions.check_recent_changes(mail.db)[0]
+    assert check.still_there is True and check.new_id == 9100 and "after" in check.verdict
+
+
+def test_recheck_survives_a_damaged_log(mail):
+    mail_actions.move_messages(mail.db, [101], EX_ARCHIVE)
+    with open(mail.log, "ab") as log:
+        log.write(b'not json\n{"time": "2026-12-21T10:00:00", "result": "moved", "key": [1], "to_mailbox_ids": [[2]]}\n\xff\xfe\n')
+    checks = mail_actions.check_recent_changes(mail.db)
+    assert len(checks) == 1 and checks[0].still_there is True
+
+
+def test_a_log_that_cannot_be_written_is_mentioned(mail, monkeypatch, tmp_path):
+    blocker = tmp_path / "not-a-folder"
+    blocker.write_text("x")
+    monkeypatch.setenv("ERROL_LOG_DIR", str(blocker))
+    result = mail_actions.move_messages(mail.db, [101], EX_ARCHIVE)
+    assert result.outcomes[0].status == "moved" and result.log_error
+
+
+def test_moving_into_a_gmail_inbox_that_already_holds_the_email_is_a_merge_not_a_failure(mail):
+    _insert(mail.db, 177, GM_ALL, 102)
+    conn = sqlite3.connect(mail.db.db_path)
+    conn.execute("INSERT INTO labels VALUES (177, ?)", (GM_INBOX,))               # already in Gmail's INBOX
+    conn.commit()
+    conn.close()
+    outcome = mail_actions.move_messages(mail.db, [102], GM_INBOX, allow_other_account=True).outcomes[0]
+    assert (outcome.status, outcome.new_id) == ("moved", 177)
+    assert "merged with a copy of this email that was already in the destination" in outcome.note
+    assert where(mail.db, 102) is None
