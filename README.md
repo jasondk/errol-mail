@@ -20,7 +20,8 @@ An MCP server that gives Claude comprehensive access to all of your email accoun
 ## Features
 
 ### 📬 Email Discovery
-- **Browse mailboxes** - List all folders across all accounts
+- **Browse mailboxes** - List all folders, grouped by account
+- **Per-account filters** - Tell same-named folders apart ("Archive" in Work vs. iCloud) by account name, address or type
 - **Search messages** - Filter by subject, sender, date range
 - **Unread/flagged** - Quick access to messages needing attention
 - **7 flag colors** - Filter by red, orange, yellow, green, blue, purple, gray
@@ -138,13 +139,18 @@ python server.py --test
 
 | Tool | Description |
 |------|-------------|
-| `list_mailboxes()` | List all mailboxes with message counts |
-| `find_mailbox(term)` | Find mailboxes by name |
+| `list_accounts()` | List mail accounts with name, address, type and counts |
+| `list_mailboxes(account)` | List all mailboxes by account, with mailbox IDs and message counts |
+| `find_mailbox(term, account)` | Find mailboxes by name; shows each one's account |
 | `get_recent_messages(limit)` | Recent messages from all folders |
 | `get_unread_messages(limit)` | Unread messages only |
-| `get_folder_messages(folder, limit)` | Messages in specific folder |
-| `search_messages(subject, sender, days_back)` | Search with filters |
-| `get_flagged_messages(color, folder)` | Filter by any of 7 flag colors |
+| `get_folder_messages(folder, limit, account)` | Messages in specific folder |
+| `search_messages(subject, sender, days_back, folder, account)` | Search with filters |
+| `get_flagged_messages(color, folder, account)` | Filter by any of 7 flag colors |
+
+`account` is optional everywhere. It takes a name, address or type shown by `list_accounts` (for example `"Work"`, `"me@example.com"` or `"iCloud"`). If it does not pick out exactly one account, the tool returns the list of accounts instead of guessing. Account names come from the macOS Internet Accounts database (`~/Library/Accounts/Accounts4.sqlite`, read-only, covered by Full Disk Access); if that cannot be read, the address is inferred from the account's recent mail and marked as inferred.
+
+`get_folder_messages` matches folder names partially, so it leaves out junk, spam and trash folders that match only by accident (`INBOX/Junk` when you ask for `INBOX`). Name such a folder (`"Junk"`) to read it.
 
 ### Reading Tools
 

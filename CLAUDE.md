@@ -7,9 +7,10 @@ Errol-Mail is a Python MCP (Model Context Protocol) server that gives AI assista
 ## Architecture
 
 ```
-server.py                    # MCP server — 26 tools exposed via FastMCP
+server.py                    # MCP server — 27 tools exposed via FastMCP
 src/
   database.py                # SQLite read-only access to Envelope Index
+  accounts.py                # Names each account ID (macOS accounts DB, else inferred from mail)
   messages.py                # Message queries (recent, search, folder)
   email_reader.py            # .emlx parsing + prompt injection detection
   threads.py                 # Thread/conversation grouping
@@ -28,6 +29,7 @@ errol.skill                  # Packaged skill (zip of SKILL.md + api_reference.m
 - **SQLite DB**: `~/Library/Mail/V10/MailData/Envelope Index` — message metadata, opened read-only via URI mode
 - **.emlx files**: `~/Library/Mail/V10/{account-uuid}/.../{rowid}.emlx` — full email content, located via pathlib.rglob
 - **AppleScript**: headless operations (flag, mark read, download) — runs silently without opening Mail UI
+- **Accounts DB**: `~/Library/Accounts/Accounts4.sqlite` — account names, addresses and types for the account IDs in mailbox URLs, opened read-only (`src/accounts.py`)
 
 ## Development Commands
 
