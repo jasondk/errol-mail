@@ -1195,7 +1195,7 @@ def list_attachments(message_id: int) -> str:
             lines.append(f"| {att['filename']} | {att['mime_type']} | {size_str} |")
 
         lines.append("")
-        lines.append(f"*Use `extract_attachment({message_id}, 'filename')` to extract a specific file*")
+        lines.append(f"*Use `get_attachment({message_id}, 'filename')` to extract a specific file*")
 
         return "\n".join(lines)
 
