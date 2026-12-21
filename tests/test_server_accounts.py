@@ -13,18 +13,6 @@ import accounts
 import database
 
 
-@pytest.fixture
-def server(mail_db, accounts_db, monkeypatch):
-    monkeypatch.setattr(database, "MAIL_DB_PATH", mail_db.db_path)
-    monkeypatch.setattr(accounts, "ACCOUNTS_DB_PATH", accounts_db)
-    accounts.clear_accounts_cache()
-    # do not read the real Mail preferences for flag names
-    monkeypatch.setattr(database, "_FLAG_NAMES_CACHE", dict(database.DEFAULT_FLAG_COLORS))
-    import server as server_module
-    yield server_module
-    accounts.clear_accounts_cache()
-
-
 def test_logs_go_to_errol_log_dir(server):
     files = [h.baseFilename for h in logging.getLogger("errol-mail").handlers if hasattr(h, "baseFilename")]
     assert files

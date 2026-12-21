@@ -148,7 +148,7 @@ from database import (
     FLAG_EMOJIS,
     DEFAULT_FLAG_COLORS
 )
-from messages import MessageQuery, mailbox_filter_sql
+from messages import MessageQuery
 from accounts import (
     Account,
     AccountLookupError,
@@ -580,7 +580,17 @@ def get_flagged_messages(
 
         db = MailDatabase()
         flag_names = get_flag_names()
-        mailbox_ids = MessageQuery(db).mailbox_ids(folder, acct.id if acct else None)
+        message_query = MessageQuery(db)
+        mailbox_ids = message_query.mailbox_ids(folder, acct.id if acct else None)
+        label_exclusion, label_exclusion_params = (None, [])
+        if not include_junk_trash:
+            # Messages labelled Spam or Trash are excluded like messages filed there
+            label_exclusion, label_exclusion_params = message_query.label_exclusion_sql(DEFAULT_EXCLUDED_FOLDERS)
+        mailbox_clause, mailbox_params = (None, [])
+        if mailbox_ids is not None:
+            # Flagged messages are few: let that narrow the query, and only check the mailbox
+            mailbox_clause, mailbox_params = message_query.mailbox_filter(
+                mailbox_ids, use_mailbox_index=False, follow_labels=bool(folder))
 
         # Map color names to flag_color values (1-7 range)
         color_map = {
@@ -640,11 +650,12 @@ def get_flagged_messages(
                 query += " AND ((m.flags >> 39) & 7) = ?"
                 params.append(flag_color_filter - 1)  # Convert 1-7 to 0-6
 
-            if mailbox_ids is not None:
-                # Flagged messages are few: let that narrow the query, and only check the mailbox
-                clause, clause_params = mailbox_filter_sql(mailbox_ids, use_mailbox_index=False)
-                query += f" AND {clause}"
-                params.extend(clause_params)
+            if mailbox_clause is not None:
+                query += f" AND {mailbox_clause}"
+                params.extend(mailbox_params)
+            if label_exclusion is not None:
+                query += f" AND {label_exclusion}"
+                params.extend(label_exclusion_params)
 
             query += " ORDER BY m.date_received DESC LIMIT ?"
             params.append(limit)

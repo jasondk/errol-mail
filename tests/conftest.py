@@ -189,3 +189,18 @@ def add_message(db_path, rowid: int, mailbox: int, sender: str, recipients=(), f
                      (rowid, address_id(recipient), position))
     conn.commit()
     conn.close()
+
+
+@pytest.fixture
+def server(mail_db, accounts_db, monkeypatch):
+    """server.py's tool functions, pointed at the fake databases."""
+    import accounts
+    import database
+    monkeypatch.setattr(database, "MAIL_DB_PATH", mail_db.db_path)
+    monkeypatch.setattr(accounts, "ACCOUNTS_DB_PATH", accounts_db)
+    accounts.clear_accounts_cache()
+    # do not read the real Mail preferences for flag names
+    monkeypatch.setattr(database, "_FLAG_NAMES_CACHE", dict(database.DEFAULT_FLAG_COLORS))
+    import server as server_module
+    yield server_module
+    accounts.clear_accounts_cache()
