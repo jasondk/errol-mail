@@ -87,3 +87,11 @@ def test_nothing_moved_does_not_claim_confirmation(tools):
     assert "Confirmed in Mail's database" not in out and "not moved" in out
     tools.fake.mode = "normal"
     assert "Confirmed in Mail's database" in tools.move_emails([102], EX_ARCHIVE)
+
+
+def test_recheck_tool_does_not_cry_wolf_over_errols_own_later_changes(tools):
+    out = tools.move_emails([101], EX_ARCHIVE)
+    tools.delete_emails([9001])
+    out = tools.check_recent_changes()
+    assert out.startswith("# Changes in the last 24 hours (2): none came undone (1 changed again later by Errol)")
+    assert "| changed again later by Errol |" in out and "NOT there" not in out

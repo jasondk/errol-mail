@@ -91,7 +91,8 @@ class Check:
     expected_folder: str
     still_there: bool
     now: str
-    verdict: str = ""             # still there | NOT there | arrived after the timeout | never arrived
+    # still there | NOT there | changed again later by Errol | arrived after the timeout | never arrived
+    verdict: str = ""
 
 
 def _label_mailbox_ids(db: MailDatabase) -> Set[int]:
@@ -609,7 +610,21 @@ def check_recent_changes(db: MailDatabase, hours: float = 24) -> List[Check]:
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
     boxes = _Mailboxes(db)
     checks: List[Check] = []
-    for line in path.read_bytes().decode("utf-8", errors="replace").splitlines():
+    lines = path.read_bytes().decode("utf-8", errors="replace").splitlines()
+
+    # What Errol itself did later to a message, by the ID that message had then:
+    # a move that Errol followed with a delete has not "come undone".
+    later_actions: Dict[int, List[Tuple[int, str, str]]] = {}
+    for position, line in enumerate(lines):
+        try:
+            entry = json.loads(line)
+            if entry.get("result") in ("moved", "deleted") and isinstance(entry.get("old_id"), int):
+                later_actions.setdefault(entry["old_id"], []).append(
+                    (position, "delete" if entry.get("tool") == "delete_emails" else "move", str(entry.get("to_folder", ""))))
+        except (ValueError, TypeError, AttributeError):
+            continue
+
+    for position, line in enumerate(lines):
         try:
             entry = json.loads(line)
             when = datetime.fromisoformat(entry["time"])
@@ -639,6 +654,11 @@ def check_recent_changes(db: MailDatabase, hours: float = 24) -> List[Check]:
             still = bool(there)
             verdict = "still there" if still else "NOT there"
         now_in = sorted({f"'{boxes.path(boxes.through(row))}' ({boxes.account_label(row.home)})" for row in copies})
+        followed = [a for a in later_actions.get(new_id, []) if a[0] > position] if new_id is not None else []
+        if verdict == "NOT there" and followed:
+            verdict = "changed again later by Errol"
+            _, action, folder = followed[0]
+            now_in = [f"Errol's later {action} put it in '{folder}'"] + now_in
         checks.append(Check(
             time=when.isoformat(timespec="seconds"), tool=str(entry.get("tool", "")), old_id=entry.get("old_id"),
             new_id=new_id, expected_folder=str(entry.get("to_folder", "")), still_there=still,

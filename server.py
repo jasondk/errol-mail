@@ -1793,7 +1793,9 @@ def check_recent_changes(hours: int = 24) -> str:
 
     Mail can show a move as done and lose it again when the mail server disagrees,
     sometimes minutes later. This reads Errol's log of its own moves and deletes and
-    looks in Mail's database again. Changes nothing. A deleted message that is no
+    looks in Mail's database again. Changes nothing. "NOT there" means a change came
+    undone or the message was moved by someone else; "changed again later by Errol"
+    means Errol itself moved or deleted it afterwards. A deleted message that is no
     longer in Trash may simply have been emptied from Trash.
     """
     try:
@@ -1801,8 +1803,12 @@ def check_recent_changes(hours: int = 24) -> str:
         if not checks:
             return f"No moves or deletes logged in the last {hours} hours."
         gone = [c for c in checks if c.verdict == "NOT there"]
+        changed_again = [c for c in checks if c.verdict == "changed again later by Errol"]
         if gone:
             header = f"# Changes in the last {hours} hours ({len(checks)}): {len(gone)} of {len(checks)} no longer where it was put"
+        elif changed_again:
+            header = (f"# Changes in the last {hours} hours ({len(checks)}): none came undone "
+                      f"({len(changed_again)} changed again later by Errol)")
         else:
             header = f"# Changes in the last {hours} hours ({len(checks)}): all still in place"
         lines = [header, "", "| When (UTC) | Action | Old ID | New ID | Put in | Check | Now in |",
