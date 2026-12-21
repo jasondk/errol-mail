@@ -80,6 +80,34 @@ def get_mailbox_info_from_url(mailbox_url: str) -> tuple[Optional[str], Optional
     return account_uuid, mailbox_path
 
 
+def applescript_text(text: str) -> str:
+    """
+    Escape text for use inside an AppleScript string literal ("...").
+
+    Mailbox names are free text; a quote or backslash in one would otherwise
+    end the string early and change what the script does.
+    """
+    return (text or "").replace("\\", "\\\\").replace('"', '\\"')
+
+
+# AppleScript lines that put the message with id `targetId` of `targetMailbox`
+# into the list `matchingMsgs` (empty if there is none).
+#
+# The message is addressed directly by its id, which takes a fraction of a
+# second in any mailbox. Asking for `every message ... whose id is` makes Mail
+# search the mailbox: 7 to 33 s for mailboxes of 40,000 to 270,000 messages
+# (measured 2026-12-21). The search stays only as a fallback.
+#
+# The class is written by its raw code, «class mssg»: the plain words
+# `message id N` do not compile, because Mail also has a property named
+# "message id" (the Message-ID header).
+MESSAGE_LOOKUP = """try
+                    set matchingMsgs to {«class mssg» id targetId of targetMailbox}
+                on error
+                    set matchingMsgs to (every message of targetMailbox whose id is targetId)
+                end try"""
+
+
 def find_account_by_uuid(account_uuid: str) -> tuple[bool, str]:
     """
     Find Mail.app account name by its UUID.
@@ -94,7 +122,7 @@ def find_account_by_uuid(account_uuid: str) -> tuple[bool, str]:
 tell application "Mail"
     repeat with acct in every account
         set acctId to id of acct
-        if acctId contains "{account_uuid}" then
+        if acctId contains "{applescript_text(account_uuid)}" then
             return name of acct
         end if
     end repeat
@@ -137,18 +165,18 @@ def trigger_message_download(message_id: int, mailbox_url: str, timeout: int = 6
     script = f'''
 tell application "Mail"
     set targetId to {message_id}
-    set targetMailboxPath to "{mailbox_path}"
+    set targetMailboxPath to "{applescript_text(mailbox_path)}"
 
     -- Find the account
     repeat with acct in every account
         set acctId to id of acct
-        if acctId contains "{account_uuid}" then
+        if acctId contains "{applescript_text(account_uuid)}" then
             -- Found account, now find mailbox
             try
                 set targetMailbox to mailbox targetMailboxPath of acct
 
-                -- Find message by ID (this can be slow for large mailboxes)
-                set matchingMsgs to (every message of targetMailbox whose id is targetId)
+                -- Find message by ID (direct address; searching the mailbox is only the fallback)
+                {MESSAGE_LOOKUP}
 
                 if (count of matchingMsgs) > 0 then
                     set msg to item 1 of matchingMsgs
@@ -301,10 +329,10 @@ tell application "Mail"
 
     repeat with acct in every account
         set acctId to id of acct
-        if acctId contains "{account_uuid}" then
+        if acctId contains "{applescript_text(account_uuid)}" then
             try
-                set targetMailbox to mailbox "{mailbox_path}" of acct
-                set matchingMsgs to (every message of targetMailbox whose id is targetId)
+                set targetMailbox to mailbox "{applescript_text(mailbox_path)}" of acct
+                {MESSAGE_LOOKUP}
 
                 if (count of matchingMsgs) > 0 then
                     set msg to item 1 of matchingMsgs
@@ -380,10 +408,10 @@ tell application "Mail"
 
     repeat with acct in every account
         set acctId to id of acct
-        if acctId contains "{account_uuid}" then
+        if acctId contains "{applescript_text(account_uuid)}" then
             try
-                set targetMailbox to mailbox "{mailbox_path}" of acct
-                set matchingMsgs to (every message of targetMailbox whose id is targetId)
+                set targetMailbox to mailbox "{applescript_text(mailbox_path)}" of acct
+                {MESSAGE_LOOKUP}
 
                 if (count of matchingMsgs) > 0 then
                     set msg to item 1 of matchingMsgs
@@ -461,10 +489,10 @@ tell application "Mail"
 
     repeat with acct in every account
         set acctId to id of acct
-        if acctId contains "{account_uuid}" then
+        if acctId contains "{applescript_text(account_uuid)}" then
             try
-                set targetMailbox to mailbox "{mailbox_path}" of acct
-                set matchingMsgs to (every message of targetMailbox whose id is targetId)
+                set targetMailbox to mailbox "{applescript_text(mailbox_path)}" of acct
+                {MESSAGE_LOOKUP}
 
                 if (count of matchingMsgs) > 0 then
                     set msg to item 1 of matchingMsgs
@@ -528,7 +556,7 @@ def trigger_message_download_silent(message_id: int, mailbox_url: str, timeout: 
     script = f'''
 tell application "Mail"
     set targetId to {message_id}
-    set targetMailboxPath to "{mailbox_path}"
+    set targetMailboxPath to "{applescript_text(mailbox_path)}"
 
     -- Count windows before opening
     set windowCountBefore to count of windows
@@ -536,12 +564,12 @@ tell application "Mail"
     -- Find the account
     repeat with acct in every account
         set acctId to id of acct
-        if acctId contains "{account_uuid}" then
+        if acctId contains "{applescript_text(account_uuid)}" then
             try
                 set targetMailbox to mailbox targetMailboxPath of acct
 
                 -- Find message by ID
-                set matchingMsgs to (every message of targetMailbox whose id is targetId)
+                {MESSAGE_LOOKUP}
 
                 if (count of matchingMsgs) > 0 then
                     set msg to item 1 of matchingMsgs

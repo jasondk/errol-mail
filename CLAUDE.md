@@ -65,6 +65,8 @@ Email content is untrusted input that becomes part of the LLM context. Defenses:
 ### Headless AppleScript
 Flag/read changes use AppleScript with plist modification rather than UI scripting. No windows open, Mail stays in background.
 
+Scripts address a message directly by its id (`«class mssg» id N of <mailbox>`), which takes a fraction of a second in any mailbox. `every message of <mailbox> whose id is N` searches the whole mailbox (7-33 s for 40,000-270,000 messages) and is kept only as a fallback; see `MESSAGE_LOOKUP` in `src/applescript_helper.py`. The plain words `message id N` do not compile, because Mail has a property named "message id".
+
 ### Flag Color Storage
 Flag colors are encoded in bits 39-41 of the `flags` integer in the messages table. Values 0-6 map to colors 1-7 (Red through Gray). Custom label names are read from `com.apple.mail` preferences via `defaults` command.
 
