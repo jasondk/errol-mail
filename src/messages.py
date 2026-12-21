@@ -12,25 +12,39 @@ import urllib.parse
 from database import MailDatabase, MAIL_V10_PATH
 
 
-def mailbox_filter_sql(mailbox_ids: List[int], use_mailbox_index: bool = True) -> Tuple[str, List[int]]:
+def mailbox_filter_sql(
+    mailbox_ids: List[int],
+    label_mailbox_ids: Optional[List[int]] = None,
+    use_mailbox_index: bool = True
+) -> Tuple[str, List[int]]:
     """
     SQL condition (for a messages table aliased `m`) that keeps only messages
     in the given mailboxes, with its parameters.
 
     Args:
         mailbox_ids: Mailboxes to keep
+        label_mailbox_ids: Those among them that hold messages through the
+            `labels` table (Gmail folders). For these, a message also counts
+            as in the mailbox when a label row says so.
         use_mailbox_index: False writes the column as `+m.mailbox`, which stops
             SQLite from driving the query by the mailbox index. The query then
             follows whatever else orders or narrows it (newest first, flagged)
             and only checks each row's mailbox. See MessageQuery.prefers_date_scan.
 
-    An empty list gives a condition that matches nothing.
+    An empty mailbox list gives a condition that matches nothing.
     """
     if not mailbox_ids:
         return "0", []
     marks = ",".join("?" * len(mailbox_ids))
     column = "m.mailbox" if use_mailbox_index else "+m.mailbox"
-    return f"{column} IN ({marks})", list(mailbox_ids)
+    if not label_mailbox_ids:
+        return f"{column} IN ({marks})", list(mailbox_ids)
+    label_marks = ",".join("?" * len(label_mailbox_ids))
+    return (
+        f"({column} IN ({marks}) OR m.ROWID IN "
+        f"(SELECT message_id FROM labels WHERE mailbox_id IN ({label_marks})))",
+        list(mailbox_ids) + list(label_mailbox_ids),
+    )
 
 
 class MessageQuery:
@@ -75,6 +89,34 @@ class MessageQuery:
         selected = sum(counts.get(mailbox_id, 0) for mailbox_id in mailbox_ids)
         return everything > 0 and selected * selected > max(limit, 1) * everything
 
+    def mailbox_filter(
+        self,
+        mailbox_ids: List[int],
+        use_mailbox_index: bool = True,
+        follow_labels: bool = True,
+        label_mailbox_ids: Optional[List[int]] = None
+    ) -> Tuple[str, List[int]]:
+        """
+        mailbox_filter_sql for these mailboxes, following Gmail labels where a
+        mailbox has them.
+
+        Args:
+            mailbox_ids: Mailboxes to keep
+            use_mailbox_index: Passed to mailbox_filter_sql
+            follow_labels: False skips labels altogether. Right when the
+                mailboxes are a whole account: its labelled messages are
+                already filed in one of its own mailboxes.
+            label_mailbox_ids: Mailboxes already known to have label rows
+                (from MailDatabase.label_mailbox_ids), to save looking again
+        """
+        if not follow_labels:
+            with_labels: List[int] = []
+        elif label_mailbox_ids is not None:
+            with_labels = [mailbox_id for mailbox_id in mailbox_ids if mailbox_id in label_mailbox_ids]
+        else:
+            with_labels = self.db.label_mailbox_ids(mailbox_ids)
+        return mailbox_filter_sql(mailbox_ids, with_labels, use_mailbox_index)
+
     def get_recent_messages(
         self,
         mailbox_id: Optional[int] = None,
@@ -96,14 +138,19 @@ class MessageQuery:
         Returns:
             List of message dictionaries
         """
+        # A mailbox holds the messages filed in it and, for Gmail folders, those labelled with it
+        mailbox_clause, mailbox_params = (None, [])
+        if mailbox_id is not None:
+            mailbox_clause, mailbox_params = self.mailbox_filter([mailbox_id])
+
         with self.db.connection() as conn:
             # Build subquery to get message ROWIDs first (fast, no joins)
-            subquery = "SELECT ROWID FROM messages WHERE 1=1"
+            subquery = "SELECT m.ROWID FROM messages m WHERE 1=1"
             subquery_params = []
 
-            if mailbox_id is not None:
-                subquery += " AND mailbox = ?"
-                subquery_params.append(mailbox_id)
+            if mailbox_clause is not None:
+                subquery += f" AND {mailbox_clause}"
+                subquery_params.extend(mailbox_params)
 
             if not include_read:
                 subquery += " AND read = 0"
@@ -345,6 +392,12 @@ class MessageQuery:
             )
             all_messages.extend(messages)
 
+        # A Gmail message can be reached through several matching folders; keep it once
+        unique = {}
+        for message in all_messages:
+            unique.setdefault(message["message_id"], message)
+        all_messages = list(unique.values())
+
         # Sort by date received and limit
         all_messages.sort(key=lambda m: m["date_received"] or "", reverse=True)
         return all_messages[:limit]
@@ -544,9 +597,10 @@ class MessageQuery:
                 params.append(cutoff_timestamp)
 
             if mailbox_ids is not None:
-                clause, clause_params = mailbox_filter_sql(
+                clause, clause_params = self.mailbox_filter(
                     mailbox_ids,
-                    use_mailbox_index=not self.prefers_date_scan(mailbox_ids, limit)
+                    use_mailbox_index=not self.prefers_date_scan(mailbox_ids, limit),
+                    follow_labels=bool(folder)
                 )
                 conditions.append(clause)
                 params.extend(clause_params)

@@ -232,6 +232,30 @@ class MailDatabase:
             except NameError:
                 pass  # Connection was never established
 
+    def label_mailbox_ids(self, mailbox_ids: List[int]) -> List[int]:
+        """
+        Which of these mailboxes hold messages through Mail's `labels` table.
+
+        Gmail files each message once (under All Mail) and records its other
+        folders (INBOX, Sent Mail, user labels) as rows of labels(message_id,
+        mailbox_id). Returns the mailbox IDs that have such rows, in order;
+        an empty list when there are none or the database has no labels table.
+        """
+        if not mailbox_ids:
+            return []
+        with self.connection() as conn:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='labels'"
+            ).fetchone()
+            if not has_table:
+                return []
+            marks = ",".join("?" * len(mailbox_ids))
+            cursor = conn.execute(
+                f"SELECT DISTINCT mailbox_id FROM labels WHERE mailbox_id IN ({marks}) ORDER BY mailbox_id",
+                list(mailbox_ids)
+            )
+            return [row[0] for row in cursor.fetchall()]
+
     def get_tables(self) -> List[str]:
         """Get list of all tables in the database"""
         with self.connection() as conn:
