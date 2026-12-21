@@ -12,17 +12,25 @@ import urllib.parse
 from database import MailDatabase, MAIL_V10_PATH
 
 
-def mailbox_filter_sql(mailbox_ids: List[int], with_labels: bool = False) -> Tuple[str, List[int]]:
+def mailbox_filter_sql(mailbox_ids: List[int], use_mailbox_index: bool = True) -> Tuple[str, List[int]]:
     """
     SQL condition (for a messages table aliased `m`) that keeps only messages
     in the given mailboxes, with its parameters.
+
+    Args:
+        mailbox_ids: Mailboxes to keep
+        use_mailbox_index: False writes the column as `+m.mailbox`, which stops
+            SQLite from driving the query by the mailbox index. The query then
+            follows whatever else orders or narrows it (newest first, flagged)
+            and only checks each row's mailbox. See MessageQuery.prefers_date_scan.
 
     An empty list gives a condition that matches nothing.
     """
     if not mailbox_ids:
         return "0", []
     marks = ",".join("?" * len(mailbox_ids))
-    return f"m.mailbox IN ({marks})", list(mailbox_ids)
+    column = "m.mailbox" if use_mailbox_index else "+m.mailbox"
+    return f"{column} IN ({marks})", list(mailbox_ids)
 
 
 class MessageQuery:
@@ -47,6 +55,25 @@ class MessageQuery:
         if not folder and account_id is None:
             return None
         return [mb["id"] for mb in self.db.find_mailbox(folder or "", account_id)]
+
+    def prefers_date_scan(self, mailbox_ids: List[int], limit: int) -> bool:
+        """
+        Should a newest-first listing limited to `limit` rows walk messages by
+        date and skip other mailboxes, rather than collect every message of
+        the selected mailboxes and sort them?
+
+        Walking by date reaches the limit after about limit * all / selected
+        rows; collecting costs about `selected` rows. So walking wins when the
+        selected mailboxes hold a large share of all mail (an inbox, a whole
+        account), and collecting wins for a small folder. Counts are Mail's
+        own per-mailbox totals.
+        """
+        if not mailbox_ids:
+            return False
+        counts = {mb["id"]: mb.get("total_count") or 0 for mb in self.db.get_mailboxes()}
+        everything = sum(counts.values())
+        selected = sum(counts.get(mailbox_id, 0) for mailbox_id in mailbox_ids)
+        return everything > 0 and selected * selected > max(limit, 1) * everything
 
     def get_recent_messages(
         self,
@@ -275,7 +302,8 @@ class MessageQuery:
         folder_name: str,
         limit: int = 20,
         include_read: bool = True,
-        account_id: Optional[str] = None
+        account_id: Optional[str] = None,
+        exclude_folders: Optional[List[str]] = None
     ) -> List[Dict[str, Any]]:
         """
         Get messages from a folder by name.
@@ -285,12 +313,24 @@ class MessageQuery:
             limit: Maximum number of messages
             include_read: Whether to include read messages
             account_id: Only folders of this account (ID from the mailbox URL)
+            exclude_folders: Folder name patterns (e.g. ["Junk", "Spam", "Trash"]) to
+                leave out when the folder name only matches them by accident. A folder
+                matching a pattern is kept only if folder_name itself contains that
+                pattern: "INBOX" does not bring in "INBOX/Junk", but "Junk" does.
 
         Returns:
             List of message dictionaries
         """
         # Find matching mailboxes
         mailboxes = self.db.find_mailbox(folder_name, account_id)
+
+        if exclude_folders:
+            asked = folder_name.lower()
+            unasked = [p.lower() for p in exclude_folders if p.lower() not in asked]
+            mailboxes = [
+                mb for mb in mailboxes
+                if not any(pattern in mb.get("folder_path", "").lower() for pattern in unasked)
+            ]
 
         if not mailboxes:
             return []
@@ -504,7 +544,10 @@ class MessageQuery:
                 params.append(cutoff_timestamp)
 
             if mailbox_ids is not None:
-                clause, clause_params = mailbox_filter_sql(mailbox_ids)
+                clause, clause_params = mailbox_filter_sql(
+                    mailbox_ids,
+                    use_mailbox_index=not self.prefers_date_scan(mailbox_ids, limit)
+                )
                 conditions.append(clause)
                 params.extend(clause_params)
 

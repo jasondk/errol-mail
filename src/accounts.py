@@ -16,7 +16,9 @@ No AppleScript is involved.
 """
 
 import logging
+import re
 import sqlite3
+import time
 import urllib.parse
 from collections import Counter
 from dataclasses import dataclass
@@ -45,7 +47,20 @@ MAX_PARENT_STEPS = 4
 RECENT_MESSAGES = 1000
 _SQL_CHUNK = 500
 
-INFERRED_NOTE = " (address inferred from recent mail)"
+INFERRED_NOTE = "address inferred from recent mail"
+
+# Folders left out of the sample an address is inferred from: anyone can fill them.
+# Same patterns as server.DEFAULT_EXCLUDED_FOLDERS.
+UNTRUSTED_FOLDER_PATTERNS = ("junk", "trash", "spam", "deleted", "bin")
+
+# An inferred address is shown to the model as an account label, so it must be a plain address.
+_PLAIN_ADDRESS = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$")
+
+# An account ID may be given in full or by a prefix at least this long.
+MIN_ID_PREFIX = 8
+
+# How long a result built without the accounts database is reused before trying again.
+DEGRADED_CACHE_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -59,19 +74,31 @@ class Account:
     source: str      # "accounts-db", "derived" or "unknown"
 
     @property
-    def label(self) -> str:
-        """Text that tells this account apart from the others."""
+    def base_label(self) -> str:
+        """Name and address, or a stand-in when neither is known."""
         if self.name and self.address and self.name.lower() != self.address.lower():
-            text = f"{self.name} · {self.address}"
-        elif self.name or self.address:
-            text = self.name or self.address
-        elif self.id:
-            text = f"{self.type_label} account {self.id[:8]}"
-        else:
-            text = "Unknown account"
+            return f"{self.name} · {self.address}"
+        if self.name or self.address:
+            return self.name or self.address
+        if self.id:
+            return f"{self.type_label} account {self.id[:8]}"
+        return "Unknown account"
+
+    @property
+    def label(self) -> str:
+        """
+        Text that tells this account apart from the others: name, address and,
+        in brackets, the account type (unless the name already says it) and a
+        note when the address is an inference.
+        """
+        details = []
+        if (self.name or self.address) and self.type_label.lower() != self.name.lower():
+            details.append(self.type_label)
         if self.source == "derived":
-            text += INFERRED_NOTE
-        return text
+            details.append(INFERRED_NOTE)
+        if details:
+            return f"{self.base_label} ({', '.join(details)})"
+        return self.base_label
 
 
 class AccountLookupError(ValueError):
@@ -139,8 +166,10 @@ def _read_accounts_db(path: Path, wanted_ids: List[str]) -> Dict[str, Tuple[str,
 
 def _derive_address(conn: sqlite3.Connection, mailbox_ids: List[int], has_recipients: bool) -> str:
     """
-    The address on the most of the account's latest messages, counted once
-    per message whether it is the sender or a recipient. "" if no messages.
+    The address on more than half of the account's latest messages, counted
+    once per message whether it is the sender or a recipient. "" when there
+    are no messages, no address has such a majority, or the winner is not a
+    plain address.
     """
     if not mailbox_ids:
         return ""
@@ -166,7 +195,12 @@ def _derive_address(conn: sqlite3.Connection, mailbox_ids: List[int], has_recipi
     counts = Counter(address for _, address in seen)
     if not counts:
         return ""
-    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0][0]
+    address, on_messages = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[0]
+    # The owner is on nearly all of their own mail. Without a clear majority, or with
+    # something that is not a plain address, there is no answer worth showing.
+    if on_messages * 2 <= len(recent) or not _PLAIN_ADDRESS.match(address):
+        return ""
+    return address
 
 
 def load_accounts(db: MailDatabase, accounts_db_path: Optional[Path] = None) -> List[Account]:
@@ -180,23 +214,38 @@ def load_accounts(db: MailDatabase, accounts_db_path: Optional[Path] = None) -> 
     Returns:
         Accounts sorted by label, local and unidentifiable ones last.
     """
-    path = accounts_db_path or ACCOUNTS_DB_PATH
+    return _load(db, accounts_db_path or ACCOUNTS_DB_PATH)[0]
 
-    groups: Dict[str, Dict[str, Any]] = {}  # lower-cased id -> {id, scheme, mailbox_ids}
+
+_WARNED_PATHS = set()
+
+
+def _load(db: MailDatabase, path: Path) -> Tuple[List[Account], bool]:
+    """load_accounts, plus whether the accounts database could be read."""
+    groups: Dict[str, Dict[str, Any]] = {}  # lower-cased id -> {id, scheme, mailbox_ids, sample_ids}
     for mailbox in db.get_mailboxes():
         account_id = mailbox.get("account_uuid") or ""
         group = groups.setdefault(account_id.lower(), {
             "id": account_id,
             "scheme": (mailbox.get("protocol") or "") if account_id else "",
             "mailbox_ids": [],
+            "sample_ids": [],
         })
         group["mailbox_ids"].append(mailbox["id"])
+        folder = (mailbox.get("folder_path") or "").lower()
+        if not any(pattern in folder for pattern in UNTRUSTED_FOLDER_PATTERNS):
+            group["sample_ids"].append(mailbox["id"])
 
     known: Dict[str, Tuple[str, str, str]] = {}
+    accounts_db_ok = True
     try:
         known = _read_accounts_db(path, [g["id"] for g in groups.values() if g["id"]])
-    except (sqlite3.Error, OSError) as exc:
-        _logger.debug(f"Accounts database not usable ({path}): {exc}")
+    except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+        accounts_db_ok = False
+        if str(path) not in _WARNED_PATHS:
+            _WARNED_PATHS.add(str(path))
+            _logger.warning(f"Accounts database not usable ({path}): {exc}. "
+                            f"Account addresses will be inferred from mail.")
 
     result: List[Account] = []
     needs_inference = [g for key, g in groups.items() if g["id"] and key not in known]
@@ -206,7 +255,11 @@ def load_accounts(db: MailDatabase, accounts_db_path: Optional[Path] = None) -> 
             has_recipients = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'recipients'").fetchone() is not None
             for group in needs_inference:
-                inferred[group["id"].lower()] = _derive_address(conn, group["mailbox_ids"], has_recipients)
+                try:
+                    inferred[group["id"].lower()] = _derive_address(conn, group["sample_ids"], has_recipients)
+                except sqlite3.Error as exc:  # tables laid out differently: no guess is better than a crash
+                    _logger.warning(f"Could not infer an address for account {group['id'][:8]}: {exc}")
+                    inferred[group["id"].lower()] = ""
 
     for key, group in groups.items():
         account_id, scheme = group["id"], group["scheme"]
@@ -225,19 +278,31 @@ def load_accounts(db: MailDatabase, accounts_db_path: Optional[Path] = None) -> 
         rank = 2 if not account.id else 1 if account.scheme == "local" else 0
         return (rank, account.label.lower())
 
-    return sorted(result, key=sort_key)
+    return sorted(result, key=sort_key), accounts_db_ok
 
 
-_ACCOUNTS_CACHE: Dict[Tuple[str, str], List[Account]] = {}
+# (mail db path, accounts db path) -> (accounts, accounts database was readable, time loaded)
+_ACCOUNTS_CACHE: Dict[Tuple[str, str], Tuple[List[Account], bool, float]] = {}
 
 
 def get_accounts(db: Optional[MailDatabase] = None) -> List[Account]:
-    """Accounts for this Mail database, loaded once per process."""
+    """
+    Accounts for this Mail database, loaded once per process.
+
+    A result built while the accounts database could not be read is reused
+    only for DEGRADED_CACHE_SECONDS, so a passing failure does not leave
+    inferred labels in place for the life of the process.
+    """
     db = db or MailDatabase()
     key = (str(db.db_path), str(ACCOUNTS_DB_PATH))
-    if key not in _ACCOUNTS_CACHE:
-        _ACCOUNTS_CACHE[key] = load_accounts(db)
-    return _ACCOUNTS_CACHE[key]
+    cached = _ACCOUNTS_CACHE.get(key)
+    if cached is not None:
+        accounts, complete, loaded_at = cached
+        if complete or time.monotonic() - loaded_at < DEGRADED_CACHE_SECONDS:
+            return accounts
+    accounts, complete = _load(db, ACCOUNTS_DB_PATH)
+    _ACCOUNTS_CACHE[key] = (accounts, complete, time.monotonic())
+    return accounts
 
 
 def clear_accounts_cache() -> None:
@@ -250,33 +315,33 @@ def resolve_account(query: str, accounts: List[Account]) -> Account:
     Find the one account a filter refers to.
 
     The filter is compared, ignoring case, with each account's name, address,
-    type and ID. A single exact match wins; failing that, a single partial
-    match. Anything else raises AccountLookupError, whose text lists the
-    accounts, because acting on a guessed account is worse than asking.
+    type, label (as the tools print it) and ID. A single exact match wins;
+    failing that, a single partial match. An ID matches in full or by a prefix
+    of at least MIN_ID_PREFIX characters, never by a fragment. Anything else
+    raises AccountLookupError, whose text lists the accounts, because acting
+    on a guessed account is worse than asking.
     """
     wanted = (query or "").strip().lower()
 
     def fields(account: Account) -> List[str]:
-        return [f.lower() for f in (account.name, account.address, account.type_label, account.id) if f]
+        texts = (account.name, account.address, account.type_label, account.base_label, account.label)
+        return [f.lower() for f in texts if f]
+
+    def id_matches(account: Account) -> bool:
+        account_id = account.id.lower()
+        return bool(account_id) and (wanted == account_id or
+                                     (len(wanted) >= MIN_ID_PREFIX and account_id.startswith(wanted)))
 
     matches: List[Account] = []
     if wanted:
-        matches = [a for a in accounts if wanted in fields(a)]
+        matches = [a for a in accounts if wanted in fields(a) or wanted == a.id.lower()]
         if not matches:
-            matches = [a for a in accounts if any(wanted in f for f in fields(a))]
+            matches = [a for a in accounts if id_matches(a) or any(wanted in f for f in fields(a))]
     if len(matches) == 1:
         return matches[0]
 
-    listing = "\n".join(f"- {a.label} ({a.type_label})" for a in accounts)
+    listing = "\n".join(f"- {a.label}" for a in accounts)
     if matches:
         raise AccountLookupError(f'Several accounts match "{query.strip()}".\n\nAccounts:\n{listing}')
     raise AccountLookupError(f"Unknown account: {(query or '').strip()}\n\nAccounts:\n{listing}")
 
-
-def account_for_mailbox(mailbox: Dict[str, Any], accounts: List[Account]) -> Account:
-    """The account a mailbox dictionary (from MailDatabase.get_mailboxes) belongs to."""
-    wanted = (mailbox.get("account_uuid") or "").lower()
-    for account in accounts:
-        if account.id.lower() == wanted:
-            return account
-    return Account("", "", "", "", "Unknown", "unknown")

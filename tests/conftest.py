@@ -158,3 +158,34 @@ def mail_db(tmp_path) -> MailDatabase:
 @pytest.fixture
 def accounts_db(tmp_path) -> Path:
     return build_accounts_db(tmp_path / "Accounts4.sqlite")
+
+
+def add_mailbox(db_path, rowid: int, url: str, total_count: int = 0) -> None:
+    """Add a mailbox row to a fake Mail database."""
+    conn = sqlite3.connect(db_path)
+    conn.execute("INSERT INTO mailboxes VALUES (?, ?, ?, 0)", (rowid, url, total_count))
+    conn.commit()
+    conn.close()
+
+
+def add_message(db_path, rowid: int, mailbox: int, sender: str, recipients=(), flagged: bool = False) -> None:
+    """Add a message, newer than every fixture message, to a fake Mail database."""
+    conn = sqlite3.connect(db_path)
+
+    def address_id(address: str) -> int:
+        row = conn.execute("SELECT ROWID FROM addresses WHERE address = ?", (address,)).fetchone()
+        if row:
+            return row[0]
+        return conn.execute("INSERT INTO addresses (address, comment) VALUES (?, '')", (address,)).lastrowid
+
+    when = 1_800_000_000 + rowid
+    conn.execute("INSERT INTO subjects VALUES (?, ?)", (rowid, f"subject {rowid}"))
+    conn.execute("INSERT INTO message_global_data VALUES (?, ?)", (rowid, f"<{rowid}@x.example>"))
+    conn.execute("INSERT INTO messages VALUES (?, ?, ?, ?, '', ?, ?, 1, ?, 0, ?, 1000, ?, ?)",
+                 (rowid, mailbox, address_id(sender), rowid, when, when,
+                  1 if flagged else 0, 0 if flagged else None, rowid, rowid))
+    for position, recipient in enumerate(recipients):
+        conn.execute("INSERT INTO recipients (message, address, type, position) VALUES (?, ?, 0, ?)",
+                     (rowid, address_id(recipient), position))
+    conn.commit()
+    conn.close()

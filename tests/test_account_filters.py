@@ -57,3 +57,32 @@ def test_mailbox_ids(mail_db):
 def test_mailbox_filter_sql():
     assert mailbox_filter_sql([3, 7]) == ("m.mailbox IN (?,?)", [3, 7])
     assert mailbox_filter_sql([]) == ("0", [])
+
+
+def test_dense_selections_are_read_newest_first(mail_db):
+    query = MessageQuery(mail_db)
+    assert query.prefers_date_scan([4, 5, 6, 7], limit=1) is True     # 8 of the 18 messages Mail counts
+    assert query.prefers_date_scan([2], limit=1) is False             # 1 of 18
+    assert query.prefers_date_scan([4, 5, 6, 7], limit=50) is False   # a long listing needs most of them anyway
+    assert query.prefers_date_scan([], limit=1) is False
+    assert mailbox_filter_sql([3, 7], use_mailbox_index=False) == ("+m.mailbox IN (?,?)", [3, 7])
+
+
+def test_results_do_not_depend_on_the_query_form(mail_db):
+    query = MessageQuery(mail_db)
+    assert ids(query.search_messages(account_id=GMAIL, limit=1)) == [205]            # newest-first form
+    assert ids(query.search_messages(account_id=GMAIL, limit=2)) == [204, 205]
+    assert ids(query.search_messages(account_id=GMAIL, limit=50)) == [201, 202, 203, 204, 205]
+
+
+def test_folder_listing_leaves_out_junk_subfolders_unless_named(mail_db):
+    from conftest import add_mailbox, add_message
+    add_mailbox(mail_db.db_path, 15, f"imap://{OTHER}/INBOX/Junk")
+    add_message(mail_db.db_path, 470, 15, "spammer@evil.example", ["pat@other.example"])
+    query = MessageQuery(mail_db)
+    junk = ["Junk", "Trash", "Spam", "Deleted", "Bin"]
+    assert 470 in ids(query.get_messages_by_folder("INBOX", account_id=OTHER))                      # old behaviour
+    assert 470 not in ids(query.get_messages_by_folder("INBOX", account_id=OTHER, exclude_folders=junk))
+    assert 470 in ids(query.get_messages_by_folder("junk", account_id=OTHER, exclude_folders=junk))  # named: wanted
+    assert 205 not in ids(query.get_messages_by_folder("mail", account_id=GMAIL, exclude_folders=junk))
+    assert ids(query.get_messages_by_folder("Spam", exclude_folders=junk)) == [205]

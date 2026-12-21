@@ -150,6 +150,8 @@ python server.py --test
 
 `account` is optional everywhere. It takes a name, address or type shown by `list_accounts` (for example `"Work"`, `"me@example.com"` or `"iCloud"`). If it does not pick out exactly one account, the tool returns the list of accounts instead of guessing. Account names come from the macOS Internet Accounts database (`~/Library/Accounts/Accounts4.sqlite`, read-only, covered by Full Disk Access); if that cannot be read, the address is inferred from the account's recent mail and marked as inferred.
 
+`get_folder_messages` matches folder names partially, so it leaves out junk, spam and trash folders that match only by accident (`INBOX/Junk` when you ask for `INBOX`). Name such a folder (`"Junk"`) to read it.
+
 ### Reading Tools
 
 | Tool | Description |

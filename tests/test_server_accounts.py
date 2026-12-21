@@ -18,6 +18,8 @@ def server(mail_db, accounts_db, monkeypatch):
     monkeypatch.setattr(database, "MAIL_DB_PATH", mail_db.db_path)
     monkeypatch.setattr(accounts, "ACCOUNTS_DB_PATH", accounts_db)
     accounts.clear_accounts_cache()
+    # do not read the real Mail preferences for flag names
+    monkeypatch.setattr(database, "_FLAG_NAMES_CACHE", dict(database.DEFAULT_FLAG_COLORS))
     import server as server_module
     yield server_module
     accounts.clear_accounts_cache()
@@ -49,7 +51,8 @@ def test_list_mailboxes_groups_by_account(server):
     assert "- [3] Sent Items" in work
     assert "- [1] Inbox (2 msgs) [1 unread]" in work
     assert "[9]" not in work
-    assert "## pat@other.example (address inferred from recent mail)" in out
+    assert "## Work · pat@work.example (Exchange)" in out
+    assert "## pat@other.example (IMAP, address inferred from recent mail)" in out
     assert "## Unknown account" in out
     assert "- [14] (root)" in out
 
@@ -121,5 +124,69 @@ def test_tools_work_without_accounts_db(mail_db, tmp_path, monkeypatch):
         assert "| pat@work.example | pat@work.example | Exchange | 3 | 4 | inferred from mail |" in out
         assert "Traceback" not in out
         assert "- [2] Archive" in server_module.list_mailboxes(account="pat@work.example")
+    finally:
+        accounts.clear_accounts_cache()
+
+
+def test_blank_account_means_no_filter(server):
+    assert server.list_mailboxes(account="  ").startswith("# Mailboxes (14 total, 7 accounts)")
+    assert "| 302 |" in server.get_folder_messages("Archive", account="")
+
+
+def test_search_and_flagged_tools_keep_junk_out_by_default(server, mail_db):
+    import sqlite3
+    conn = sqlite3.connect(mail_db.db_path)
+    conn.execute("UPDATE messages SET flagged = 1, flags = 0 WHERE ROWID = 205")  # 205 sits in [Gmail]/Spam
+    conn.commit()
+    conn.close()
+    assert "| 205 |" not in server.search_messages(account="gmail")
+    assert "| 205 |" in server.search_messages(account="gmail", include_junk_trash=True)
+    assert "| 205 |" not in server.get_flagged_messages(account="gmail")
+    assert "| 205 |" in server.get_flagged_messages(account="gmail", include_junk_trash=True)
+
+
+def test_folder_tool_wants_a_folder_name(server):
+    assert server.get_folder_messages("", account="gmail").startswith("Please give a folder name")
+    assert server.get_folder_messages("   ").startswith("Please give a folder name")
+
+
+def test_folder_tool_leaves_out_junk_subfolders_unless_named(server, mail_db):
+    from conftest import OTHER, add_mailbox, add_message
+    add_mailbox(mail_db.db_path, 15, f"imap://{OTHER}/INBOX/Junk")
+    add_message(mail_db.db_path, 470, 15, "spammer@evil.example", ["pat@other.example"])
+    assert "| 470 |" not in server.get_folder_messages("INBOX", account="pat@other.example")
+    assert "| 470 |" not in server.get_folder_messages("INBOX")
+    assert "| 403 |" in server.get_folder_messages("INBOX", account="pat@other.example")
+    assert "| 470 |" in server.get_folder_messages("Junk", account="pat@other.example")
+    assert "| 205 |" not in server.get_folder_messages("mail", account="gmail")  # "[Gmail]/Spam" contains "mail"
+    assert "| 205 |" in server.get_folder_messages("Spam")
+
+
+def test_account_text_is_escaped_wherever_it_is_shown(mail_db, accounts_db, monkeypatch):
+    import sqlite3
+    conn = sqlite3.connect(accounts_db)
+    conn.execute("UPDATE ZACCOUNT SET ZACCOUNTDESCRIPTION = 'Work | [ops]' WHERE ZACCOUNTDESCRIPTION = 'Work'")
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(database, "MAIL_DB_PATH", mail_db.db_path)
+    monkeypatch.setattr(accounts, "ACCOUNTS_DB_PATH", accounts_db)
+    monkeypatch.setattr(database, "_FLAG_NAMES_CACHE", dict(database.DEFAULT_FLAG_COLORS))
+    accounts.clear_accounts_cache()
+    import server as server_module
+    try:
+        outputs = [
+            server_module.list_accounts(),
+            server_module.list_mailboxes(),
+            server_module.find_mailbox("Archive"),
+            server_module.find_mailbox("NoSuchFolder", account="exchange"),
+            server_module.get_folder_messages("Archive", account="exchange"),
+            server_module.get_folder_messages("NoSuchFolder", account="exchange"),
+            server_module.search_messages(account="exchange"),
+            server_module.get_flagged_messages(account="exchange"),
+            server_module.list_mailboxes(account="nobody"),
+        ]
+        for out in outputs:
+            assert "Work | [ops]" not in out
+            assert "Work \\| \\[ops\\]" in out
     finally:
         accounts.clear_accounts_cache()

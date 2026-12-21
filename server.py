@@ -210,7 +210,12 @@ def _account_arg(account: Optional[str]) -> Tuple[Optional[Account], Optional[st
     try:
         return resolve_account(str(account), get_accounts()), None
     except AccountLookupError as e:
-        return None, str(e)
+        return None, escape_markdown(str(e))
+
+
+def _account_text(acct: Account) -> str:
+    """An account's label, safe to place in headings, titles and tables."""
+    return escape_markdown(acct.label)
 
 
 @mcp.tool()
@@ -284,7 +289,7 @@ def list_mailboxes(account: Optional[str] = None) -> str:
             groups.setdefault((mb.get("account_uuid") or "").lower(), []).append(mb)
 
         # Accounts in their listed order; any ID the account list lacks goes last
-        headings = [(a.id.lower(), a.label) for a in accounts if a.id.lower() in groups]
+        headings = [(a.id.lower(), _account_text(a)) for a in accounts if a.id.lower() in groups]
         known = {key for key, _ in headings}
         headings += [(key, "Unknown account") for key in groups if key not in known]
 
@@ -292,7 +297,7 @@ def list_mailboxes(account: Optional[str] = None) -> str:
         lines = [f"# Mailboxes ({len(mailboxes)} total, {len(headings)} {plural})"]
 
         for key, label in headings:
-            lines.append(f"\n## {escape_markdown(label)}")
+            lines.append(f"\n## {label}")
             for mb in groups[key]:
                 unread = f" [{mb['unread_count']} unread]" if mb.get('unread_count') else ""
                 total = f" ({mb['total_count']} msgs)" if mb.get('total_count') else ""
@@ -324,11 +329,11 @@ def find_mailbox(search_term: str, account: Optional[str] = None) -> str:
 
         db = MailDatabase()
         accounts = get_accounts(db)
-        labels = {a.id.lower(): a.label for a in accounts}
+        labels = {a.id.lower(): _account_text(a) for a in accounts}
         matches = db.find_mailbox(search_term, acct.id if acct else None)
 
         if not matches:
-            where = f" in account {acct.label}" if acct else ""
+            where = f" in account {_account_text(acct)}" if acct else ""
             return f"No mailboxes found matching '{search_term}'{where}"
 
         lines = [f"# Mailboxes matching '{search_term}' ({len(matches)} found)\n"]
@@ -337,7 +342,7 @@ def find_mailbox(search_term: str, account: Optional[str] = None) -> str:
             lines.append(f"## {mb['folder_path']}")
             lines.append(f"- **ID**: {mb['id']}")
             account_label = labels.get((mb.get("account_uuid") or "").lower(), "Unknown account")
-            lines.append(f"- **Account**: {escape_markdown(account_label)}")
+            lines.append(f"- **Account**: {account_label}")
             lines.append(f"- **Protocol**: {mb['protocol']}")
             lines.append(f"- **Total messages**: {mb['total_count']}")
             lines.append(f"- **Unread**: {mb['unread_count']}")
@@ -430,20 +435,28 @@ def get_folder_messages(
         account: Only this account's folders. A name, address or type from list_accounts (optional).
             Without it, same-named folders of every account (INBOX, Archive) are combined.
 
-    Returns messages from matching folder(s), sorted by date.
+    Returns messages from matching folder(s), sorted by date. Junk, spam and trash
+    folders that only match by accident (for example "INBOX/Junk" for "INBOX") are
+    left out; name such a folder ("Junk") to read it.
     """
+    if not folder_name or not str(folder_name).strip():
+        return ("Please give a folder name (list_mailboxes shows them). For one account's "
+                "recent mail without naming a folder, use search_messages(account=..., days_back=...).")
+
     try:
         acct, error = _account_arg(account)
         if error:
             return error
-        where = f" - account {acct.label}" if acct else ""
+        where = f" - account {_account_text(acct)}" if acct else ""
 
+        # Junk, spam and trash subfolders are left out unless the folder name asks for them
         query = MessageQuery()
         messages = query.get_messages_by_folder(
             folder_name,
             limit=limit,
             include_read=not unread_only,
-            account_id=acct.id if acct else None
+            account_id=acct.id if acct else None,
+            exclude_folders=DEFAULT_EXCLUDED_FOLDERS
         )
 
         if not messages:
@@ -517,7 +530,7 @@ def search_messages(
         if folder:
             filters.append(f"folder '{folder}'")
         if acct:
-            filters.append(f"account {acct.label}")
+            filters.append(f"account {_account_text(acct)}")
         filter_desc = ", ".join(filters)
 
         return _format_messages(messages, f"Search Results ({len(messages)}) - {filter_desc}")
@@ -563,7 +576,7 @@ def get_flagged_messages(
         acct, error = _account_arg(account)
         if error:
             return error
-        where = f" - account {acct.label}" if acct else ""
+        where = f" - account {_account_text(acct)}" if acct else ""
 
         db = MailDatabase()
         flag_names = get_flag_names()
@@ -628,7 +641,8 @@ def get_flagged_messages(
                 params.append(flag_color_filter - 1)  # Convert 1-7 to 0-6
 
             if mailbox_ids is not None:
-                clause, clause_params = mailbox_filter_sql(mailbox_ids)
+                # Flagged messages are few: let that narrow the query, and only check the mailbox
+                clause, clause_params = mailbox_filter_sql(mailbox_ids, use_mailbox_index=False)
                 query += f" AND {clause}"
                 params.extend(clause_params)
 
