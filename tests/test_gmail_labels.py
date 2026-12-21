@@ -86,3 +86,80 @@ def test_flagged_in_gmail_inbox(server):
     out = server.get_flagged_messages(folder="INBOX", account="gmail")
     assert "| 201 |" in out
     assert "| 103 |" not in out
+
+
+# --- junk stays out when it is reached through a label --------------------------------------
+
+JUNK = ["Junk", "Trash", "Spam", "Deleted", "Bin"]
+
+
+def _label(mail_db, message_id, mailbox_id):
+    conn = sqlite3.connect(mail_db.db_path)
+    conn.execute("INSERT INTO labels VALUES (?, ?)", (message_id, mailbox_id))
+    conn.commit()
+    conn.close()
+
+
+def test_message_labelled_spam_is_excluded_like_spam(mail_db):
+    _label(mail_db, 204, 7)  # filed under All Mail, labelled [Gmail]/Spam
+    query = MessageQuery(mail_db)
+    assert query.search_messages(folder="Spam", exclude_folders=JUNK) == []
+    assert ids(query.search_messages(account_id=GMAIL, exclude_folders=JUNK)) == [201, 202, 203]
+    assert ids(query.search_messages(folder="All Mail", exclude_folders=JUNK)) == [201, 202, 203]
+    assert 204 not in ids(query.get_recent_messages(exclude_folders=JUNK))
+    # asked for without the exclusion, it is all still there
+    assert ids(query.search_messages(folder="Spam")) == [204, 205]
+    assert 204 in ids(query.get_recent_messages())
+
+
+def test_flagged_tool_excludes_messages_labelled_spam(server, mail_db):
+    _label(mail_db, 201, 7)  # 201 is flagged, filed under All Mail, now also labelled Spam
+    assert "| 201 |" not in server.get_flagged_messages(account="gmail")
+    assert "| 201 |" not in server.get_flagged_messages(folder="Spam")
+    assert "| 201 |" not in server.get_flagged_messages(folder="INBOX", account="gmail")
+    assert "| 201 |" in server.get_flagged_messages(folder="Spam", include_junk_trash=True)
+
+
+def test_search_tool_excludes_messages_labelled_spam(server, mail_db):
+    _label(mail_db, 204, 7)
+    assert "| 204 |" not in server.search_messages(account="gmail")
+    assert "| 204 |" not in server.search_messages(folder="Spam")
+    assert "| 204 |" in server.search_messages(folder="Spam", include_junk_trash=True)
+
+
+# --- cost and robustness ----------------------------------------------------------------------
+
+def test_one_label_lookup_per_folder_query(mail_db, monkeypatch):
+    calls = []
+    original = MailDatabase.label_mailbox_ids
+
+    def counting(self, mailbox_ids):
+        calls.append(list(mailbox_ids))
+        return original(self, mailbox_ids)
+
+    monkeypatch.setattr(MailDatabase, "label_mailbox_ids", counting)
+    found = MessageQuery(mail_db).get_messages_by_folder("INBOX")  # five mailboxes match
+    assert ids(found) == [101, 102, 201, 202, 301, 401, 402, 403, 404]
+    assert len(calls) == 1
+
+
+def test_account_only_search_does_not_consult_labels(mail_db, monkeypatch):
+    calls = []
+    monkeypatch.setattr(MailDatabase, "label_mailbox_ids", lambda self, mailbox_ids: calls.append(1) or [])
+    assert ids(MessageQuery(mail_db).search_messages(account_id=GMAIL)) == [201, 202, 203, 204, 205]
+    assert calls == []
+
+
+def test_labels_table_with_another_layout_is_ignored(tmp_path):
+    path = build_mail_db(tmp_path / "odd-labels")
+    conn = sqlite3.connect(path)
+    conn.execute("DROP TABLE labels")
+    conn.execute("CREATE TABLE labels (msg INTEGER, box INTEGER)")
+    conn.commit()
+    conn.close()
+    db = MailDatabase(path)
+    assert db.label_mailbox_ids([5, 6]) == []
+    query = MessageQuery(db)
+    assert query.get_messages_by_folder("INBOX", account_id=GMAIL) == []
+    assert ids(query.get_messages_by_folder("INBOX", account_id=ICLOUD)) == [301]
+    assert ids(query.search_messages(folder="All Mail", exclude_folders=JUNK)) == [201, 202, 203, 204]

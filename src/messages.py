@@ -98,7 +98,7 @@ class MessageQuery:
     ) -> Tuple[str, List[int]]:
         """
         mailbox_filter_sql for these mailboxes, following Gmail labels where a
-        mailbox has them.
+        mailbox has them. Mailboxes without label rows keep the plain condition.
 
         Args:
             mailbox_ids: Mailboxes to keep
@@ -117,13 +117,40 @@ class MessageQuery:
             with_labels = self.db.label_mailbox_ids(mailbox_ids)
         return mailbox_filter_sql(mailbox_ids, with_labels, use_mailbox_index)
 
+    def excluded_mailbox_ids(self, exclude_folders: Optional[List[str]]) -> List[int]:
+        """Mailboxes whose folder path contains one of the patterns (Junk, Spam, Trash, ...)."""
+        if not exclude_folders:
+            return []
+        patterns = [pattern.lower() for pattern in exclude_folders]
+        return [
+            mb["id"] for mb in self.db.get_mailboxes()
+            if any(pattern in (mb.get("folder_path") or "").lower() for pattern in patterns)
+        ]
+
+    def label_exclusion_sql(self, exclude_folders: Optional[List[str]]) -> Tuple[Optional[str], List[int]]:
+        """
+        SQL condition (messages aliased `m`) that drops messages labelled with
+        an excluded folder, with its parameters; (None, []) when no excluded
+        folder has label rows.
+
+        A Gmail message filed under All Mail can carry a Spam or Trash label.
+        Excluding by the mailbox a message is filed in would let it through.
+        """
+        excluded = self.excluded_mailbox_ids(exclude_folders)
+        label_ids = self.db.label_mailbox_ids(excluded) if excluded else []
+        if not label_ids:
+            return None, []
+        marks = ",".join("?" * len(label_ids))
+        return f"m.ROWID NOT IN (SELECT message_id FROM labels WHERE mailbox_id IN ({marks}))", label_ids
+
     def get_recent_messages(
         self,
         mailbox_id: Optional[int] = None,
         limit: int = 20,
         offset: int = 0,
         include_read: bool = True,
-        exclude_folders: Optional[List[str]] = None
+        exclude_folders: Optional[List[str]] = None,
+        label_mailbox_ids: Optional[List[int]] = None
     ) -> List[Dict[str, Any]]:
         """
         Get recent messages, optionally filtered by mailbox.
@@ -134,6 +161,8 @@ class MessageQuery:
             offset: Number of messages to skip (for pagination)
             include_read: Whether to include read messages (False = unread only)
             exclude_folders: List of folder name patterns to exclude (e.g., ["Junk", "Spam"])
+            label_mailbox_ids: Mailboxes already known to have label rows, when the
+                caller has looked them up (saves a lookup per mailbox)
 
         Returns:
             List of message dictionaries
@@ -141,7 +170,9 @@ class MessageQuery:
         # A mailbox holds the messages filed in it and, for Gmail folders, those labelled with it
         mailbox_clause, mailbox_params = (None, [])
         if mailbox_id is not None:
-            mailbox_clause, mailbox_params = self.mailbox_filter([mailbox_id])
+            mailbox_clause, mailbox_params = self.mailbox_filter([mailbox_id], label_mailbox_ids=label_mailbox_ids)
+        # Messages labelled Spam or Trash are excluded like messages filed there
+        label_exclusion, label_exclusion_params = self.label_exclusion_sql(exclude_folders)
 
         with self.db.connection() as conn:
             # Build subquery to get message ROWIDs first (fast, no joins)
@@ -166,6 +197,10 @@ class MessageQuery:
                     placeholders = ",".join("?" * len(excluded_mailbox_ids))
                     subquery += f" AND mailbox NOT IN ({placeholders})"
                     subquery_params.extend(excluded_mailbox_ids)
+
+            if label_exclusion is not None:
+                subquery += f" AND {label_exclusion}"
+                subquery_params.extend(label_exclusion_params)
 
             subquery += " ORDER BY date_received DESC LIMIT ? OFFSET ?"
             subquery_params.extend([limit, offset])
@@ -382,13 +417,15 @@ class MessageQuery:
         if not mailboxes:
             return []
 
-        # Get messages from all matching mailboxes
+        # Get messages from all matching mailboxes (one label lookup for all of them)
+        with_labels = self.db.label_mailbox_ids([mb["id"] for mb in mailboxes])
         all_messages = []
         for mb in mailboxes:
             messages = self.get_recent_messages(
                 mailbox_id=mb["id"],
                 limit=limit,
-                include_read=include_read
+                include_read=include_read,
+                label_mailbox_ids=with_labels
             )
             all_messages.extend(messages)
 
@@ -531,6 +568,10 @@ class MessageQuery:
         """
         # Folder and account both come down to a set of mailboxes
         mailbox_ids = self.mailbox_ids(folder, account_id)
+        label_exclusion, label_exclusion_params = (None, [])
+        if exclude_folders:
+            # Messages labelled Spam or Trash are excluded like messages filed there
+            label_exclusion, label_exclusion_params = self.label_exclusion_sql(exclude_folders)
         if mailbox_ids is not None and not mailbox_ids:
             return []
 
@@ -565,6 +606,9 @@ class MessageQuery:
                 like_clauses = " OR ".join(["mb.url LIKE ?" for _ in exclude_folders])
                 conditions.append(f"NOT ({like_clauses})")
                 params.extend([f"%{pattern}%" for pattern in exclude_folders])
+            if label_exclusion is not None:
+                conditions.append(label_exclusion)
+                params.extend(label_exclusion_params)
 
             if sender_contains:
                 # Split search term into words for flexible matching

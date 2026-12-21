@@ -582,6 +582,10 @@ def get_flagged_messages(
         flag_names = get_flag_names()
         message_query = MessageQuery(db)
         mailbox_ids = message_query.mailbox_ids(folder, acct.id if acct else None)
+        label_exclusion, label_exclusion_params = (None, [])
+        if not include_junk_trash:
+            # Messages labelled Spam or Trash are excluded like messages filed there
+            label_exclusion, label_exclusion_params = message_query.label_exclusion_sql(DEFAULT_EXCLUDED_FOLDERS)
         mailbox_clause, mailbox_params = (None, [])
         if mailbox_ids is not None:
             # Flagged messages are few: let that narrow the query, and only check the mailbox
@@ -649,6 +653,9 @@ def get_flagged_messages(
             if mailbox_clause is not None:
                 query += f" AND {mailbox_clause}"
                 params.extend(mailbox_params)
+            if label_exclusion is not None:
+                query += f" AND {label_exclusion}"
+                params.extend(label_exclusion_params)
 
             query += " ORDER BY m.date_received DESC LIMIT ?"
             params.append(limit)

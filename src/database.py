@@ -167,6 +167,16 @@ def format_flag(flag_color: Optional[int], include_emoji: bool = True) -> str:
     return name
 
 
+# Mailboxes that have rows in the labels table, per database path: (time read, mailbox IDs)
+_LABEL_MAILBOX_CACHE: Dict[str, Any] = {}
+LABEL_CACHE_SECONDS = 60
+
+
+def clear_label_cache() -> None:
+    """Forget which mailboxes have label rows, so the next lookup reads them again."""
+    _LABEL_MAILBOX_CACHE.clear()
+
+
 class MailDatabaseError(Exception):
     """Exception for Mail database access errors"""
     pass
@@ -239,22 +249,36 @@ class MailDatabase:
         Gmail files each message once (under All Mail) and records its other
         folders (INBOX, Sent Mail, user labels) as rows of labels(message_id,
         mailbox_id). Returns the mailbox IDs that have such rows, in order;
-        an empty list when there are none or the database has no labels table.
+        an empty list when there are none, the database has no labels table,
+        or that table is laid out differently.
+
+        The set of mailboxes with label rows is read once and reused for
+        LABEL_CACHE_SECONDS, so this costs no query on most calls.
         """
         if not mailbox_ids:
             return []
-        with self.connection() as conn:
-            has_table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='labels'"
-            ).fetchone()
-            if not has_table:
-                return []
-            marks = ",".join("?" * len(mailbox_ids))
-            cursor = conn.execute(
-                f"SELECT DISTINCT mailbox_id FROM labels WHERE mailbox_id IN ({marks}) ORDER BY mailbox_id",
-                list(mailbox_ids)
-            )
-            return [row[0] for row in cursor.fetchall()]
+        with_labels = self._mailboxes_with_labels()
+        return sorted(mailbox_id for mailbox_id in set(mailbox_ids) if mailbox_id in with_labels)
+
+    def _mailboxes_with_labels(self) -> frozenset:
+        key = str(self.db_path)
+        cached = _LABEL_MAILBOX_CACHE.get(key)
+        if cached is not None and time.monotonic() - cached[0] < LABEL_CACHE_SECONDS:
+            return cached[1]
+        found: frozenset = frozenset()
+        try:
+            with self.connection() as conn:
+                has_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='labels'"
+                ).fetchone()
+                if has_table:
+                    cursor = conn.execute("SELECT DISTINCT mailbox_id FROM labels")
+                    found = frozenset(row[0] for row in cursor.fetchall())
+        except sqlite3.Error as e:
+            # A labels table of another shape: carry on as if there were no labels
+            _logger.warning(f"Could not read label mailboxes: {e}")
+        _LABEL_MAILBOX_CACHE[key] = (time.monotonic(), found)
+        return found
 
     def get_tables(self) -> List[str]:
         """Get list of all tables in the database"""
