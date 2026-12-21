@@ -18,7 +18,7 @@ import logging
 import time
 import functools
 from pathlib import Path
-from typing import Optional, List, Callable, Any
+from typing import Optional, List, Callable, Any, Tuple
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -34,7 +34,11 @@ def setup_logging() -> logging.Logger:
     Logs to ~/Library/Logs/errol-mail/server.log
     Uses stderr only if MCP_DEBUG env var is set (for development).
     """
-    log_dir = Path.home() / "Library" / "Logs" / "errol-mail"
+    # ERROL_LOG_DIR moves the log elsewhere (the tests use it)
+    if os.environ.get("ERROL_LOG_DIR"):
+        log_dir = Path(os.environ["ERROL_LOG_DIR"])
+    else:
+        log_dir = Path.home() / "Library" / "Logs" / "errol-mail"
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / "server.log"
 
@@ -144,7 +148,13 @@ from database import (
     FLAG_EMOJIS,
     DEFAULT_FLAG_COLORS
 )
-from messages import MessageQuery
+from messages import MessageQuery, mailbox_filter_sql
+from accounts import (
+    Account,
+    AccountLookupError,
+    get_accounts,
+    resolve_account,
+)
 from email_reader import parse_emlx_file, get_emlx_flag_color
 from threads import ThreadQuery
 from attachments import (
@@ -179,26 +189,67 @@ mcp = FastMCP("apple-mail")
 # MAILBOX TOOLS
 # ============================================================================
 
+ACCOUNT_SOURCE_TEXT = {
+    "accounts-db": "macOS accounts",
+    "derived": "inferred from mail",
+    "unknown": "unknown",
+}
+
+
+def _account_arg(account: Optional[str]) -> Tuple[Optional[Account], Optional[str]]:
+    """
+    Turn a tool's optional `account` argument into an Account.
+
+    Returns (account, None) when it names exactly one account, (None, None)
+    when no filter was given, and (None, message) when it matches no account
+    or several. The message lists the accounts; tools return it as is, so a
+    filter is never applied to a guessed account.
+    """
+    if account is None or not str(account).strip():
+        return None, None
+    try:
+        return resolve_account(str(account), get_accounts()), None
+    except AccountLookupError as e:
+        return None, str(e)
+
+
 @mcp.tool()
 @log_tool_call
-def list_mailboxes() -> str:
+def list_accounts() -> str:
     """
-    List all mailboxes (folders) in Apple Mail.
+    List the mail accounts set up in Apple Mail.
 
-    Returns a list of all mail folders across all accounts, with message counts.
-    Useful for discovering what folders exist before querying messages.
+    Returns each account's name, address and type, with how many mailboxes and
+    messages it holds. Pass a name, address or type from this list as the
+    `account` argument of the mailbox and message tools to stay within one account.
     """
     try:
         db = MailDatabase()
+        accounts = get_accounts(db)
         mailboxes = db.get_mailboxes()
+        with db.connection() as conn:
+            rows_per_mailbox = {
+                row[0]: row[1]
+                for row in conn.execute("SELECT mailbox, COUNT(*) FROM messages GROUP BY mailbox")
+            }
 
-        lines = [f"# Mailboxes ({len(mailboxes)} total)\n"]
+        lines = [f"# Accounts ({len(accounts)})\n"]
+        lines.append("| Account | Address | Type | Mailboxes | Messages | Source |")
+        lines.append("|---------|---------|------|----------:|---------:|--------|")
 
-        for mb in mailboxes:
-            unread = f" [{mb['unread_count']} unread]" if mb.get('unread_count') else ""
-            total = f" ({mb['total_count']} msgs)" if mb.get('total_count') else ""
-            path = mb['folder_path'] or '(root)'
-            lines.append(f"- {path}{total}{unread}")
+        for acct in accounts:
+            own = [mb for mb in mailboxes if (mb.get("account_uuid") or "").lower() == acct.id.lower()]
+            message_count = sum(rows_per_mailbox.get(mb["id"], 0) for mb in own)
+            shown = acct.name or acct.address or acct.label
+            source = ACCOUNT_SOURCE_TEXT.get(acct.source, acct.source)
+            lines.append(
+                f"| {escape_markdown(shown)} | {escape_markdown(acct.address)} | {acct.type_label} "
+                f"| {len(own)} | {message_count} | {source} |"
+            )
+
+        lines.append("")
+        lines.append("*Use an account's name, address or type as the `account` argument of "
+                     "list_mailboxes, find_mailbox, get_folder_messages, search_messages and get_flagged_messages.*")
 
         return "\n".join(lines)
 
@@ -208,27 +259,85 @@ def list_mailboxes() -> str:
 
 @mcp.tool()
 @log_tool_call
-def find_mailbox(search_term: str) -> str:
+def list_mailboxes(account: Optional[str] = None) -> str:
+    """
+    List all mailboxes (folders) in Apple Mail, grouped by account.
+
+    Args:
+        account: Only this account's mailboxes. A name, address or type from list_accounts (optional)
+
+    Returns every mail folder under its account, with its mailbox ID in brackets
+    and message counts. Several accounts can have a folder of the same name
+    (INBOX, Archive); the account heading and the ID tell them apart.
+    """
+    try:
+        acct, error = _account_arg(account)
+        if error:
+            return error
+
+        db = MailDatabase()
+        accounts = get_accounts(db)
+        mailboxes = db.find_mailbox("", acct.id) if acct else db.get_mailboxes()
+
+        groups = {}
+        for mb in mailboxes:
+            groups.setdefault((mb.get("account_uuid") or "").lower(), []).append(mb)
+
+        # Accounts in their listed order; any ID the account list lacks goes last
+        headings = [(a.id.lower(), a.label) for a in accounts if a.id.lower() in groups]
+        known = {key for key, _ in headings}
+        headings += [(key, "Unknown account") for key in groups if key not in known]
+
+        plural = "account" if len(headings) == 1 else "accounts"
+        lines = [f"# Mailboxes ({len(mailboxes)} total, {len(headings)} {plural})"]
+
+        for key, label in headings:
+            lines.append(f"\n## {escape_markdown(label)}")
+            for mb in groups[key]:
+                unread = f" [{mb['unread_count']} unread]" if mb.get('unread_count') else ""
+                total = f" ({mb['total_count']} msgs)" if mb.get('total_count') else ""
+                path = mb['folder_path'] or '(root)'
+                lines.append(f"- [{mb['id']}] {path}{total}{unread}")
+
+        return "\n".join(lines)
+
+    except MailDatabaseError as e:
+        return f"Error: {e}"
+
+
+@mcp.tool()
+@log_tool_call
+def find_mailbox(search_term: str, account: Optional[str] = None) -> str:
     """
     Find mailboxes by name.
 
     Args:
         search_term: Partial name to search for (case-insensitive)
+        account: Only this account's mailboxes. A name, address or type from list_accounts (optional)
 
-    Returns detailed info about matching mailboxes including ID, path, and counts.
+    Returns detailed info about matching mailboxes including ID, account, path, and counts.
     """
     try:
+        acct, error = _account_arg(account)
+        if error:
+            return error
+
         db = MailDatabase()
-        matches = db.find_mailbox(search_term)
+        accounts = get_accounts(db)
+        labels = {a.id.lower(): a.label for a in accounts}
+        matches = db.find_mailbox(search_term, acct.id if acct else None)
 
         if not matches:
-            return f"No mailboxes found matching '{search_term}'"
+            where = f" in account {acct.label}" if acct else ""
+            return f"No mailboxes found matching '{search_term}'{where}"
 
         lines = [f"# Mailboxes matching '{search_term}' ({len(matches)} found)\n"]
 
         for mb in matches:
             lines.append(f"## {mb['folder_path']}")
             lines.append(f"- **ID**: {mb['id']}")
+            account_label = labels.get((mb.get("account_uuid") or "").lower(), "Unknown account")
+            lines.append(f"- **Account**: {escape_markdown(account_label)}")
             lines.append(f"- **Protocol**: {mb['protocol']}")
             lines.append(f"- **Total messages**: {mb['total_count']}")
             lines.append(f"- **Unread**: {mb['unread_count']}")
@@ -308,7 +417,8 @@ def get_unread_messages(limit: int = 20, include_junk_trash: bool = False) -> st
 def get_folder_messages(
     folder_name: str,
     limit: int = 20,
-    unread_only: bool = False
+    unread_only: bool = False,
+    account: Optional[str] = None
 ) -> str:
     """
     Get messages from a specific folder.
@@ -317,21 +427,29 @@ def get_folder_messages(
         folder_name: Folder name to search for (partial match, e.g. "Projects")
         limit: Maximum number of messages (default: 20)
         unread_only: Only return unread messages (default: False)
+        account: Only this account's folders. A name, address or type from list_accounts (optional).
+            Without it, same-named folders of every account (INBOX, Archive) are combined.
 
     Returns messages from matching folder(s), sorted by date.
     """
     try:
+        acct, error = _account_arg(account)
+        if error:
+            return error
+        where = f" - account {acct.label}" if acct else ""
+
         query = MessageQuery()
         messages = query.get_messages_by_folder(
             folder_name,
             limit=limit,
-            include_read=not unread_only
+            include_read=not unread_only,
+            account_id=acct.id if acct else None
         )
 
         if not messages:
-            return f"No messages found in folder '{folder_name}' (folder may not exist or be empty)"
+            return f"No messages found in folder '{folder_name}'{where} (folder may not exist or be empty)"
 
-        return _format_messages(messages, f"Messages in '{folder_name}' ({len(messages)})")
+        return _format_messages(messages, f"Messages in '{folder_name}' ({len(messages)}){where}")
 
     except MailDatabaseError as e:
         return f"Error: {e}"
@@ -345,7 +463,8 @@ def search_messages(
     days_back: Optional[int] = None,
     folder: Optional[str] = None,
     limit: int = 50,
-    include_junk_trash: bool = False
+    include_junk_trash: bool = False,
+    account: Optional[str] = None
 ) -> str:
     """
     Search messages with filters.
@@ -360,13 +479,18 @@ def search_messages(
             These folders are excluded by default as a security measure since junk mail
             is more likely to contain malicious content such as prompt injection attempts.
             Only set to True when the user explicitly asks to search junk, spam, or trash.
+        account: Only this account's messages. A name, address or type from list_accounts (optional)
 
     At least one filter should be provided. Returns matching messages sorted by date.
     """
-    if not any([subject, sender, days_back, folder]):
-        return "Please provide at least one search filter (subject, sender, days_back, or folder)"
+    if not any([subject, sender, days_back, folder, account and str(account).strip()]):
+        return "Please provide at least one search filter (subject, sender, days_back, folder, or account)"
 
     try:
+        acct, error = _account_arg(account)
+        if error:
+            return error
+
         query = MessageQuery()
         exclude = DEFAULT_EXCLUDED_FOLDERS if not include_junk_trash else None
         messages = query.search_messages(
@@ -375,7 +499,8 @@ def search_messages(
             days_back=days_back,
             folder=folder,
             exclude_folders=exclude,
-            limit=limit
+            limit=limit,
+            account_id=acct.id if acct else None
         )
 
         if not messages:
@@ -389,6 +514,10 @@ def search_messages(
             filters.append(f"sender contains '{sender}'")
         if days_back:
             filters.append(f"last {days_back} days")
+        if folder:
+            filters.append(f"folder '{folder}'")
+        if acct:
+            filters.append(f"account {acct.label}")
         filter_desc = ", ".join(filters)
 
         return _format_messages(messages, f"Search Results ({len(messages)}) - {filter_desc}")
@@ -407,10 +536,11 @@ def get_flagged_messages(
     color: Optional[str] = None,
     folder: Optional[str] = None,
     limit: int = 20,
-    include_junk_trash: bool = False
+    include_junk_trash: bool = False,
+    account: Optional[str] = None
 ) -> str:
     """
-    Get flagged messages, optionally filtered by flag color or folder.
+    Get flagged messages, optionally filtered by flag color, folder or account.
 
     Args:
         color: Filter by flag color (red, orange, yellow, green, blue, purple, gray)
@@ -421,6 +551,7 @@ def get_flagged_messages(
             These folders are excluded by default as a security measure since junk mail
             is more likely to contain malicious content such as prompt injection attempts.
             Only set to True when the user explicitly asks to see junk, spam, or trash.
+        account: Only this account's messages. A name, address or type from list_accounts (optional)
 
     Returns flagged messages with their flag color/label shown.
 
@@ -429,8 +560,14 @@ def get_flagged_messages(
     those messages will show as 🚩 (generic flag).
     """
     try:
+        acct, error = _account_arg(account)
+        if error:
+            return error
+        where = f" - account {acct.label}" if acct else ""
+
         db = MailDatabase()
         flag_names = get_flag_names()
+        mailbox_ids = MessageQuery(db).mailbox_ids(folder, acct.id if acct else None)
 
         # Map color names to flag_color values (1-7 range)
         color_map = {
@@ -490,9 +627,10 @@ def get_flagged_messages(
                 query += " AND ((m.flags >> 39) & 7) = ?"
                 params.append(flag_color_filter - 1)  # Convert 1-7 to 0-6
 
-            if folder:
-                query += " AND mb.url LIKE ?"
-                params.append(f"%{folder}%")
+            if mailbox_ids is not None:
+                clause, clause_params = mailbox_filter_sql(mailbox_ids)
+                query += f" AND {clause}"
+                params.extend(clause_params)
 
             query += " ORDER BY m.date_received DESC LIMIT ?"
             params.append(limit)
@@ -503,15 +641,15 @@ def get_flagged_messages(
         if not rows:
             if flag_color_filter:
                 label = format_flag(flag_color_filter)
-                return f"No {label} flagged messages found."
-            return "No flagged messages found"
+                return f"No {label} flagged messages found{where}."
+            return f"No flagged messages found{where}"
 
         # Format as table
         if flag_color_filter:
             label = format_flag(flag_color_filter)
-            header = f"# Flagged Messages - {label} ({len(rows)})"
+            header = f"# Flagged Messages - {label} ({len(rows)}){where}"
         else:
-            header = f"# All Flagged Messages ({len(rows)})"
+            header = f"# All Flagged Messages ({len(rows)}){where}"
 
         lines = [header, ""]
         lines.append("| ID | Flag | Date | From | Subject |")
