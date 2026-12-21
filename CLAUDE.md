@@ -7,7 +7,7 @@ Errol-Mail is a Python MCP (Model Context Protocol) server that gives AI assista
 ## Architecture
 
 ```
-server.py                    # MCP server — 27 tools exposed via FastMCP
+server.py                    # MCP server — 30 tools exposed via FastMCP
 src/
   database.py                # SQLite read-only access to Envelope Index
   accounts.py                # Names each account ID (macOS accounts DB, else inferred from mail)
@@ -15,7 +15,8 @@ src/
   email_reader.py            # .emlx parsing + prompt injection detection
   threads.py                 # Thread/conversation grouping
   attachments.py             # Attachment extraction to temp dir
-  applescript_helper.py      # Headless flag/read/download via osascript
+  applescript_helper.py      # Headless flag/read/download/move/delete via osascript
+  mail_actions.py            # Move and delete: checks, grouping, confirmation in the database, action log
 mail_cli.py                  # CLI interface for manual testing
 check_fda.py                 # Full Disk Access diagnostic tool
 docs/
@@ -66,6 +67,13 @@ Email content is untrusted input that becomes part of the LLM context. Defenses:
 Flag/read changes use AppleScript with plist modification rather than UI scripting. No windows open, Mail stays in background.
 
 Scripts address a message directly by its id (`«class mssg» id N of <mailbox>`), which takes a fraction of a second in any mailbox. `every message of <mailbox> whose id is N` searches the whole mailbox (7-33 s for 40,000-270,000 messages) and is kept only as a fallback; see `MESSAGE_LOOKUP` in `src/applescript_helper.py`. The plain words `message id N` do not compile, because Mail has a property named "message id".
+
+### Moving and Deleting (`src/mail_actions.py`)
+- Mail's answer is never trusted: Mail has said "ok" to moves that came undone. A message counts as moved only when a row with the same `global_message_id` is found in the destination, checked twice. `check_recent_changes` re-reads `actions.log` later, because a server can undo a change after minutes.
+- A moved or deleted message gets a new ROWID; copies of one email share `global_message_id`, so results are counted per key.
+- Gmail (any account with rows in `labels`): moves out of or within it are refused. Verified on Gmail's server: through Mail a move only adds a label and the original stays put. Delete works (Trash). Moves into Gmail work.
+- One message is addressed directly; several from one mailbox go as one `every message ... whose (id is A or id is B)` command. Mail rejects a list of messages, and a loop gains nothing.
+- Delete is refused for anything already in a trash folder (that would be permanent). 25 messages per call.
 
 ### Flag Color Storage
 Flag colors are encoded in bits 39-41 of the `flags` integer in the messages table. Values 0-6 map to colors 1-7 (Red through Gray). Custom label names are read from `com.apple.mail` preferences via `defaults` command.

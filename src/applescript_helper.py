@@ -642,6 +642,63 @@ end tell
         }
 
 
+def act_on_messages(verb: str, account_id: str, mailbox_path: str, message_ids: list,
+                    destination: Optional[tuple] = None, timeout: int = 60) -> Dict[str, Any]:
+    """
+    Ask Mail to move or delete messages of one mailbox (runs headless).
+
+    Args:
+        verb: "move" or "delete"
+        account_id: Account ID of the mailbox the messages are reached through
+        mailbox_path: Folder path of that mailbox, e.g. "INBOX" or "Inbox/Projects"
+        message_ids: Database ROWIDs. One is addressed directly; several are
+            selected by one filter, which Mail carries out as a single command
+            (a list of messages is rejected by Mail, and a loop gains nothing)
+        destination: (account id, folder path) for a move
+        timeout: Seconds to wait for Mail
+
+    Returns:
+        {"ok": bool, "timed_out": bool, "message": str}. "ok" only means Mail
+        raised no error: Mail has answered "ok" to moves that did not stick,
+        so callers must confirm the result in the database.
+    """
+    if verb not in ("move", "delete") or not message_ids or (verb == "move" and not destination):
+        return {"ok": False, "timed_out": False, "message": f"Invalid request: {verb}"}
+
+    source = f'mailbox "{applescript_text(mailbox_path)}" of account id "{applescript_text(account_id)}"'
+    try:
+        ids = [int(message_id) for message_id in message_ids]
+    except (TypeError, ValueError):
+        return {"ok": False, "timed_out": False, "message": "Invalid request: message IDs must be numbers"}
+    if len(ids) == 1:
+        target = f"«class mssg» id {ids[0]} of {source}"
+    else:
+        target = f"(every message of {source} whose ({' or '.join(f'id is {i}' for i in ids)}))"
+
+    if verb == "move":
+        action = (f'move {target} to mailbox "{applescript_text(destination[1])}" '
+                  f'of account id "{applescript_text(destination[0])}"')
+        guard = ""
+    else:
+        action = f"delete {target}"
+        # "delete" must mean "to Trash": refuse if this account deletes outright
+        guard = (f'    if (move deleted messages to trash of account id "{applescript_text(account_id)}") is false then '
+                 f'error "this account does not move deleted messages to Trash"\n')
+
+    script = f'''
+with timeout of {max(int(timeout) - 5, 10)} seconds
+tell application "Mail"
+{guard}    {action}
+end tell
+end timeout
+return "SUCCESS"
+'''
+    success, result = run_applescript(script, timeout=timeout, operation=f"{verb}_{len(ids)}_messages")
+    # -1712 is AppleScript's "AppleEvent timed out", whatever language the message is in
+    timed_out = not success and ("timed out" in result.lower() or "-1712" in result)
+    return {"ok": success, "timed_out": timed_out, "message": result}
+
+
 def minimize_mail() -> Dict[str, Any]:
     """
     Minimize all Mail.app windows (useful after batch operations).
