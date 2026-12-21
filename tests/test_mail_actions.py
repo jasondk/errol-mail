@@ -194,7 +194,7 @@ def test_a_move_that_bounces_back_is_not_reported_as_moved(mail):
     outcome = mail_actions.move_messages(mail.db, [101], EX_ARCHIVE).outcomes[0]
     assert outcome.status == "not moved"
     assert outcome.new_id is None
-    assert "Inbox" in outcome.note
+    assert "back in 'Inbox'" in outcome.note and "ID 9002" in outcome.note     # where it is now, and its new ID
 
 
 def test_mail_saying_ok_while_nothing_happens_is_not_a_move(mail):

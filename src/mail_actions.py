@@ -474,6 +474,7 @@ def _settle_group(db, boxes, verb, done, failed, members, keys, source, destinat
                   outcomes, problem, existing_elsewhere, log_extra) -> None:
     """Turn what the database shows into one outcome per message."""
     current = {r.rowid: r for r in _read_copies(db, keys)}
+    back_in_source: Set[int] = set()
     for key in keys:
         same_email = sorted((row for row in members if row.key == key), key=lambda r: r.rowid)
         new_ids = sorted(arrived[key])
@@ -491,8 +492,18 @@ def _settle_group(db, boxes, verb, done, failed, members, keys, source, destinat
                 notes.append("merged with a copy of this email that was already in the destination")
             else:
                 outcome.status = failed
-                outcome.note = (problem + "it left its folder but was not found in the destination; "
-                                + _where_now(db, boxes, row, source, destinations))
+                originals = {r.rowid for r in members}
+                returned = sorted(r.rowid for r in current.values()
+                                  if r.key == key and source in r.membership and r.rowid not in originals
+                                  and r.rowid not in back_in_source)
+                if returned:
+                    # Mail took it and put it back: same folder, new ID
+                    back_in_source.add(returned[0])
+                    outcome.note = (f"{problem}Mail did not keep it in the destination; it is back in "
+                                    f"'{boxes.path(source)}' with a new ID, likely ID {returned[0]}")
+                else:
+                    outcome.note = (problem + "it left its folder but was not found in the destination; "
+                                    + _where_now(db, boxes, row, source, destinations))
                 continue
             landed = current.get(outcome.new_id)
             if verb == "delete" and landed is not None:
