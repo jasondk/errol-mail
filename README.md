@@ -178,6 +178,11 @@ python server.py --test
 | `mark_email_unread(message_id)` | Mark as unread | No |
 | `set_email_flag(message_id, color)` | Set flag color, by color or by your flag label | No |
 | `clear_email_flag(message_id)` | Remove flag | No |
+| `move_emails(message_ids, destination_mailbox_id, allow_other_account)` | Move 1-25 messages to an existing folder; returns each message's new ID | No |
+| `delete_emails(message_ids)` | Move 1-25 messages to their account's Trash (never permanent) | No |
+| `check_recent_changes(hours)` | Re-check that recent moves and deletes are still in place | No |
+
+Moving and deleting: Errol asks Mail to do it and then looks for each message in Mail's database, twice, before reporting it as moved; Mail's own answer is not trusted. A moved message gets a new ID. Messages in a Gmail account cannot be moved (through Mail a move only adds a label and Gmail keeps the original in place) but can be deleted. A move into another account needs `allow_other_account=true`. Every change is written to `actions.log` beside the server log (IDs, folders and Message-ID only).
 
 ### Server-Side Tools
 

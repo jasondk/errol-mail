@@ -75,6 +75,9 @@ MESSAGES = {
 # Gmail keeps each message once under All Mail; folders are labels.
 LABELS = [(201, 5), (202, 5), (203, 6)]
 
+MESSAGE_COLUMNS = ("ROWID, mailbox, sender, subject, subject_prefix, date_sent, date_received, read, flagged, "
+                   "flags, flag_color, size, conversation_id, global_message_id")
+
 SCHEMA = """
 CREATE TABLE mailboxes (ROWID INTEGER PRIMARY KEY, url TEXT, total_count INTEGER, unread_count INTEGER);
 CREATE TABLE subjects (ROWID INTEGER PRIMARY KEY, subject TEXT);
@@ -83,7 +86,8 @@ CREATE TABLE message_global_data (ROWID INTEGER PRIMARY KEY, message_id_header T
 CREATE TABLE messages (
     ROWID INTEGER PRIMARY KEY, mailbox INTEGER, sender INTEGER, subject INTEGER, subject_prefix TEXT,
     date_sent INTEGER, date_received INTEGER, read INTEGER, flagged INTEGER, flags INTEGER,
-    flag_color INTEGER, size INTEGER, conversation_id INTEGER, global_message_id INTEGER
+    flag_color INTEGER, size INTEGER, conversation_id INTEGER, global_message_id INTEGER,
+    deleted INTEGER DEFAULT 0
 );
 CREATE TABLE recipients (ROWID INTEGER PRIMARY KEY, message INTEGER, address INTEGER, type INTEGER, position INTEGER);
 CREATE TABLE labels (message_id INTEGER, mailbox_id INTEGER);
@@ -114,7 +118,7 @@ def build_mail_db(path: Path) -> Path:
         flagged = 0 if colour is None else 1
         flags = 0 if colour is None else colour << 39
         conn.execute(
-            "INSERT INTO messages VALUES (?, ?, ?, ?, '', ?, ?, 1, ?, ?, ?, 1000, ?, ?)",
+            f"INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES (?, ?, ?, ?, '', ?, ?, 1, ?, ?, ?, 1000, ?, ?)",
             (rowid, mailbox, address_id(sender), rowid, base_time + rowid, base_time + rowid,
              flagged, flags, colour, rowid, rowid))
         conn.execute("INSERT INTO recipients (message, address, type, position) VALUES (?, ?, 0, 0)",
@@ -181,7 +185,7 @@ def add_message(db_path, rowid: int, mailbox: int, sender: str, recipients=(), f
     when = 1_800_000_000 + rowid
     conn.execute("INSERT INTO subjects VALUES (?, ?)", (rowid, f"subject {rowid}"))
     conn.execute("INSERT INTO message_global_data VALUES (?, ?)", (rowid, f"<{rowid}@x.example>"))
-    conn.execute("INSERT INTO messages VALUES (?, ?, ?, ?, '', ?, ?, 1, ?, 0, ?, 1000, ?, ?)",
+    conn.execute(f"INSERT INTO messages ({MESSAGE_COLUMNS}) VALUES (?, ?, ?, ?, '', ?, ?, 1, ?, 0, ?, 1000, ?, ?)",
                  (rowid, mailbox, address_id(sender), rowid, when, when,
                   1 if flagged else 0, 0 if flagged else None, rowid, rowid))
     for position, recipient in enumerate(recipients):
